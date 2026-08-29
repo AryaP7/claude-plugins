@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Detects the repo's stack and writes .claude/spec-pipeline.json.
+# Idempotent: an existing config is printed, never overwritten (use --force).
+#   --print   print the effective config (creating it if absent)
+#   --force   re-detect and overwrite
+set -uo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=sp-common.sh
+source "$DIR/sp-common.sh"
+
+FORCE=0
+for a in "$@"; do [[ "$a" == "--force" ]] && FORCE=1; done
+
+ROOT="$(sp_project_dir)"
+CFG="$ROOT/.claude/spec-pipeline.json"
+cd "$ROOT" || exit 0
+
+if [[ -f "$CFG" && $FORCE -eq 0 ]]; then cat "$CFG"; exit 0; fi
+
+has() { [[ -e "$ROOT/$1" ]]; }
+pkg_has() { [[ -f "$ROOT/package.json" ]] && jq -e --arg k "$1" \
+  '((.devDependencies // {}) + (.dependencies // {})) | has($k)' "$ROOT/package.json" >/dev/null 2>&1; }
+
+stack=unknown; exts='[]'; typecheck=""; test_file=""; test_all=""; test_json=""; reporter=""; tc_requires=""
+src='["src","lib","app"]'; tests='["tests","test","__tests__","spec"]'
+exempt='["/types/","/schemas/","/models/","/interfaces/",".d.ts"]'
+patterns='["{dir}/{stem}.test.{ext}","{dir}/{stem}.spec.{ext}","{dir}/__tests__/{stem}.test.{ext}","{dir}/__tests__/{stem}.spec.{ext}","tests/{stem}.test.{ext}","test/{stem}.test.{ext}"]'
+
+if has tsconfig.json || pkg_has typescript; then
+  stack=typescript; exts='["ts","tsx","mts","cts"]'
+  typecheck='npx --no-install tsc --noEmit --pretty false'; tc_requires='tsconfig.json'
+elif has package.json; then
+  stack=javascript; exts='["js","jsx","mjs","cjs"]'
+  typecheck='node --check {file}'
+fi
+
+if [[ "$stack" == "typescript" || "$stack" == "javascript" ]]; then
+  if pkg_has vitest; then
+    test_file='npx --no-install vitest run --silent {file}'; test_all='npx --no-install vitest run --silent'
+    test_json='npx --no-install vitest run --reporter=json --silent'; reporter=vitest
+  elif pkg_has jest; then
+    test_file='npx --no-install jest --silent {file}'; test_all='npx --no-install jest --silent'
+    test_json='npx --no-install jest --json'; reporter=jest
+  else
+    test_all='npm test --silent'; reporter=none
+  fi
+elif has pyproject.toml || has setup.py || has requirements.txt || has setup.cfg; then
+  stack=python; exts='["py"]'
+  src='["src","app","lib"]'; tests='["tests","test"]'
+  exempt='["/types/","/schemas/","/models/","__init__.py"]'
+  patterns='["{dir}/test_{stem}.{ext}","tests/test_{stem}.{ext}","test/test_{stem}.{ext}","{dir}/{stem}_test.{ext}","tests/{stem}_test.{ext}"]'
+  command -v mypy >/dev/null 2>&1 && typecheck='mypy --no-error-summary .' || typecheck='python -m compileall -q {file}'
+  test_file='python -m pytest -q --no-header {file}'; test_all='python -m pytest -q --no-header'
+  test_json='python -m pytest -q --no-header -rA'; reporter=pytest
+elif has go.mod; then
+  stack=go; exts='["go"]'
+  src='["."]'; tests='["."]'; exempt='["/types/","/models/"]'
+  patterns='["{dir}/{stem}_test.{ext}"]'
+  typecheck='go build ./...'; tc_requires='go.mod'; test_file='go test ./$(dirname {file})/...'
+  test_all='go test ./...'; test_json='go test -json ./...'; reporter=gotest
+elif has Cargo.toml; then
+  stack=rust; exts='["rs"]'
+  src='["src"]'; tests='["tests"]'; exempt='["/types/","/models/","mod.rs"]'
+  patterns='["tests/{stem}.{ext}","{dir}/{stem}_test.{ext}"]'
+  typecheck='cargo check --quiet'; tc_requires='Cargo.toml'; test_file='cargo test --quiet'
+  test_all='cargo test --quiet'; test_json='cargo test --quiet -- --format json -Z unstable-options'; reporter=cargo
+fi
+
+mkdir -p "$ROOT/.claude"
+jq -n \
+  --arg version "3.0" --arg stack "$stack" --arg reporter "$reporter" \
+  --arg typecheck "$typecheck" --arg tc_requires "$tc_requires" --arg test_file "$test_file" \
+  --arg test_all "$test_all" --arg test_json "$test_json" \
+  --argjson source_exts "$exts" --argjson source_roots "$src" \
+  --argjson test_roots "$tests" --argjson exempt "$exempt" --argjson patterns "$patterns" '{
+    version: $version,
+    stack: $stack,
+    enabled: true,
+    source_roots: $source_roots,
+    source_exts: $source_exts,
+    test_roots: $test_roots,
+    exempt_path_patterns: $exempt,
+    test_name_patterns: $patterns,
+    typecheck_cmd: $typecheck,
+    typecheck_requires: $tc_requires,
+    test_file_cmd: $test_file,
+    test_all_cmd: $test_all,
+    test_json_cmd: $test_json,
+    test_reporter: $reporter,
+    typecheck_timeout: 120,
+    test_timeout: 180,
+    max_report_lines: 40,
+    dread_test_threshold: 30
+  }' > "$CFG"
+
+cat "$CFG"

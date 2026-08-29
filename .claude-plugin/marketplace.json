@@ -1,0 +1,11 @@
+{
+  "name": "claude-plugins",
+  "owner": { "name": "AryaP7" },
+  "plugins": [
+    {
+      "name": "spec-pipeline",
+      "source": "./plugins/spec-pipeline",
+      "description": "Adversarial spec generation and test-first build execution, gated by a validated build manifest."
+    }
+  ]
+}

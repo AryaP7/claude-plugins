@@ -2,7 +2,7 @@
 name: master-spec
 description: Adversarially interrogate a feature concept, threat-model it with STRIDE+DREAD, and emit a specification plus a machine-validated build manifest that /build-spec executes. Use before writing code for a new feature, service, or product surface when you want the design attacked first.
 when_to_use: Starting a new feature or service; hardening an existing design; you want assumptions challenged, threats scored and budgeted, and acceptance criteria pinned to testable BDD scenarios before implementation begins.
-argument-hint: <feature description> [--no-interview] [--update]
+argument-hint: <feature description | --feature F1> [--no-interview] [--update]
 allowed-tools: Read, Grep, Glob, Write, Edit, Bash(bash ${CLAUDE_PLUGIN_ROOT}/scripts/* *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/* *), Bash(git log *), Bash(git diff *), Bash(mkdir *)
 effort: high
 ---
@@ -23,6 +23,8 @@ Outputs, both under `docs/specs/`:
 - `<SLUG>.manifest.json` — the machine contract `/build-spec` executes. **This is the source of truth for module boundaries and build order.** The prose is documentation.
 
 `--update`: read the existing spec and manifest first, scope Phase 1 to what is changing, patch only affected sections, and append to `## 9. CHANGELOG` rather than rewriting history.
+
+`--feature <id>`: this feature already has product context. Read `docs/product/product.manifest.json` and `docs/product/features/<id>.md` first, take SLUG from that feature's `spec_slug`, and carry its problem, persona, goal and acceptance signals into Phase 1 — those are settled, so interrogate the *engineering* design rather than re-litigating whether to build it. Its `acceptance` entries seed section 7's scenarios. After Phase 4 passes, set that feature's `spec_status` to `specced` in the product manifest.
 
 ---
 

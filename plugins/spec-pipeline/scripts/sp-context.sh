@@ -22,7 +22,23 @@ else
   echo "stack: unconfigured"
 fi
 
+# product-level progress, shown in every mode when a product manifest exists
+pm="$ROOT/docs/product/product.manifest.json"
+if [[ -f "$pm" ]]; then
+  echo "product: $(jq -r '.product // "?"' "$pm")  |  features: $(jq -r '[.features[]|.spec_status] | group_by(.) | map("\(.[0]): \(length)") | join(", ")' "$pm" 2>/dev/null || echo '?')"
+fi
+
 case "$mode" in
+  product)
+    if [[ -f "$pm" ]]; then
+      echo "--- product validation ---"
+      python3 "$DIR/validate-product.py" "$pm" 2>&1 | tail -25 || true
+      echo "--- next unspecced feature ---"
+      jq -r '.build_order[] as $f | .features[] | select(.id==$f and .spec_status=="pending") | "\(.id) \(.name) [\(.priority)] -> /master-spec --feature \(.id)"' "$pm" 2>/dev/null | head -3 || true
+    else
+      echo "no product manifest yet -- this run creates docs/product/product.manifest.json"
+    fi
+    ;;
   spec)
     echo "existing specs: $(ls docs/specs/*.md 2>/dev/null | tr '\n' ' ' | sed 's/ $//' || true)"
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then

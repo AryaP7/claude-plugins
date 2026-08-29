@@ -18,4 +18,6 @@ Read the block above and tell the user, in a few lines:
 3. Blocked modules, with the upstream cause distinguished from the modules blocked only by cascade.
 4. The single next action: resume with `/build-spec <manifest>`, fix the manifest, or — if the cursor says `COMPLETE` — merge or discard the worktree.
 
-If no build is in progress and no manifest was given, say so and point at `/master-spec`. Do not start a build from this skill.
+If a product manifest exists, lead with product-level progress — how many features are `pending`, `specced`, `built` — and name the next feature to spec, before the module-level detail.
+
+If no build is in progress and no manifest was given, say so and point at `/product-spec` when there is no product manifest, or `/master-spec --feature <id>` when there is. Do not start a build from this skill.

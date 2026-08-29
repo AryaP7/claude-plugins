@@ -24,7 +24,15 @@ Outputs, both under `docs/specs/`:
 
 `--update`: read the existing spec and manifest first, scope Phase 1 to what is changing, patch only affected sections, and append to `## 9. CHANGELOG` rather than rewriting history.
 
-`--feature <id>`: this feature already has product context. Read `docs/product/product.manifest.json` and `docs/product/features/<id>.md` first, take SLUG from that feature's `spec_slug`, and carry its problem, persona, goal and acceptance signals into Phase 1 — those are settled, so interrogate the *engineering* design rather than re-litigating whether to build it. Its `acceptance` entries seed section 7's scenarios. After Phase 4 passes, set that feature's `spec_status` to `specced` in the product manifest.
+`--feature <id>`: the upstream layers already settled this feature's intent. Load **only its slice**:
+
+```bash
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/ctx.py feature <id>
+```
+
+That returns the feature's problem, goal and metric, persona, governing decisions, binding constraints and acceptance signals — and nothing about any other feature. Take SLUG from its `spec_slug`. Interrogate the *engineering* design; do not re-litigate whether to build it. Its `acceptance` entries seed section 7's scenarios, and any constraint it returns is binding on section 2 and 4.
+
+After Phase 4 passes, set that feature's `spec_status` to `specced` in `docs/product/scope.manifest.json`.
 
 ---
 
@@ -58,7 +66,13 @@ This checks what earlier versions of this pipeline only asserted: unique ids, de
 
 **Fix and re-run until it exits 0.** Do not hand the user a manifest with errors, and do not edit the validator to make it pass. Report remaining warnings with a one-line justification for each you are deliberately leaving.
 
-Then tell the user the exact next command:
+Then, when this spec came from a feature, confirm the chain is unbroken:
+
+```bash
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/trace.py
+```
+
+and tell the user the exact next command:
 
 ```
 /build-spec docs/specs/<SLUG>.manifest.json

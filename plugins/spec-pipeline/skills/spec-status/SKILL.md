@@ -1,23 +1,32 @@
 ---
 name: spec-status
-description: Show the state of the current spec-pipeline build — manifest validation, which modules are done, blocked, or next, and what is standing between here and Definition of Done. Use to check progress, decide whether to resume, or diagnose a stalled build.
-argument-hint: [path to manifest]
+description: Show where the whole pipeline stands — product, scope, architecture, specs and the current build — plus any broken links in the traceability chain and the single next action. Use to check progress, resume after a break, or start cold in a fresh session.
+when_to_use: Checking progress; resuming work; a fresh session with no conversation history; diagnosing a stalled build or a broken product-to-code link.
+argument-hint: "[--full]"
 allowed-tools: Read, Bash(bash ${CLAUDE_PLUGIN_ROOT}/scripts/* *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/* *)
 ---
 
-# Build status
+# Pipeline status
 
+## Position
 ```!
-bash ${CLAUDE_PLUGIN_ROOT}/scripts/sp-context.sh build "$ARGUMENTS"
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/ctx.py summary --max-bytes 2000
 ```
 
-Read the block above and tell the user, in a few lines:
+## Broken links
+```!
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/trace.py 2>&1 | head -30 || true
+```
 
-1. Whether a build is in flight, and which module is next.
-2. Any manifest errors — these block the build entirely and are fixed with `/master-spec <feature> --update`, not by hand-editing the manifest.
-3. Blocked modules, with the upstream cause distinguished from the modules blocked only by cascade.
-4. The single next action: resume with `/build-spec <manifest>`, fix the manifest, or — if the cursor says `COMPLETE` — merge or discard the worktree.
+Read both blocks and tell the user, in a few lines:
 
-If a product manifest exists, lead with product-level progress — how many features are `pending`, `specced`, `built` — and name the next feature to spec, before the module-level detail.
+1. **Where the pipeline is** — which layers exist, and the next action. This block is generated from files on disk, not from conversation history, so it is correct in a fresh session with no context.
+2. **Broken links, by layer.** Architecture breaks before `/architect` has run are expected — say so rather than reporting them as failures.
+3. **The build**, if one is in flight: next module, anything blocked, and whether a passing DoD receipt exists.
+4. **One next command**, not a menu.
 
-If no build is in progress and no manifest was given, say so and point at `/product-spec` when there is no product manifest, or `/master-spec --feature <id>` when there is. Do not start a build from this skill.
+Route by what is missing: no product → `/discover`; product but no features → `/scope`; features but no components → `/architect`; a `pending` feature → `/master-spec --feature <id>`; a `specced` feature → `/build-spec <manifest>`; a COMPLETE build → merge or discard the worktree.
+
+With `--full`, also run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/ctx.py queue` and show the whole build queue.
+
+Never start a build from this skill. It is read-only by design — it does not even create the stack config.

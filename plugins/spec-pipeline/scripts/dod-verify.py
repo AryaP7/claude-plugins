@@ -10,7 +10,7 @@ a verifier that silently passes is worse than no verifier.
 Usage: dod-verify.py <manifest.json> [--config .claude/spec-pipeline.json] [--json]
 Exit 0 = every MUST covered by a passing test. 1 = gaps. 2 = could not verify.
 """
-import json, os, re, subprocess, sys
+import hashlib, json, os, re, subprocess, sys
 
 def norm(s):
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
@@ -72,19 +72,36 @@ def main():
     if not args:
         print("usage: dod-verify.py <manifest.json>", file=sys.stderr); sys.exit(2)
 
-    manifest = json.load(open(args[0], encoding="utf-8"))
+    mpath = os.path.abspath(args[0])
+    manifest = json.load(open(mpath, encoding="utf-8"))
+    # Anchor the config to the manifest's repo, not the process CWD -- run from a
+    # worktree, the v3 version silently found no config and exited 2 forever.
+    repo = os.path.dirname(mpath)
+    while repo != os.path.dirname(repo) and not os.path.isdir(os.path.join(repo, ".claude")):
+        repo = os.path.dirname(repo)
+    if cfg_path == ".claude/spec-pipeline.json":
+        cand = os.path.join(repo, ".claude", "spec-pipeline.json")
+        if os.path.isfile(cand): cfg_path = cand
     cfg = json.load(open(cfg_path, encoding="utf-8")) if os.path.isfile(cfg_path) else {}
+
+    reqs = manifest.get("must_requirements") or []
+    if not reqs:
+        emit(as_json, 2, [], [], mpath,
+             "manifest declares no must_requirements -- there is nothing to verify. "
+             "A build with no stated requirements cannot be 'done'; re-run /master-spec.")
     reporter = cfg.get("test_reporter", "none")
     cmd = cfg.get("test_json_cmd") or cfg.get("test_all_cmd")
     if not cmd:
-        emit(as_json, 2, [], [], "no test command configured in .claude/spec-pipeline.json")
+        emit(as_json, 2, [], [], mpath,
+             "no test command configured. Set test_json_cmd and test_reporter in "
+             ".claude/spec-pipeline.json (detect-stack.sh could not infer a runner it can parse).")
     code, out, errout = run(cmd, cfg.get("test_timeout", 180) * 3)
     blob = out + "\n" + errout
 
     parser = PARSERS.get(reporter)
     names = parser(blob) if parser else None
     if names is None:
-        emit(as_json, 2, [], [],
+        emit(as_json, 2, [], [], mpath,
              f"could not parse passing test names from '{reporter}' output "
              f"(exit {code}). NOT verified -- do not report the build complete. "
              f"First 40 lines:\n" + "\n".join(blob.splitlines()[:40]))
@@ -92,7 +109,7 @@ def main():
 
     covered, gaps = [], []
     modmap = {m.get("id"): m for m in manifest.get("modules", [])}
-    for req in manifest.get("must_requirements", []):
+    for req in reqs:
         rid = req.get("id")
         scens = req.get("bdd_scenarios") or []
         if not scens:
@@ -103,10 +120,31 @@ def main():
         if scens and not miss: covered.append(rid)
         else: gaps.append({"must": rid, "missing_scenarios": miss or ["<no scenario declared>"]})
 
-    emit(as_json, 1 if (gaps or code != 0) else 0, covered, gaps,
+    emit(as_json, 1 if (gaps or code != 0) else 0, covered, gaps, mpath,
          "" if code == 0 else f"test command exited {code}; some tests are failing.")
 
-def emit(as_json, code, covered, gaps, note):
+def write_receipt(mpath, code, covered, gaps, note):
+    """spec-state.sh finish requires this receipt. Without it the build cannot be
+    marked COMPLETE -- v3 marked it COMPLETE regardless of the DoD result."""
+    try:
+        import subprocess as sp
+        common = sp.run(["git", "-C", os.path.dirname(mpath) or ".", "rev-parse", "--git-common-dir"],
+                        capture_output=True, text=True)
+        if common.returncode != 0: return
+        gd = common.stdout.strip()
+        if not os.path.isabs(gd):
+            gd = os.path.abspath(os.path.join(os.path.dirname(mpath) or ".", gd))
+        out = os.path.join(gd, "spec-pipeline"); os.makedirs(out, exist_ok=True)
+        h = hashlib.sha256(open(mpath, "rb").read()).hexdigest()[:16] if os.path.isfile(mpath) else ""
+        json.dump({"ok": code == 0, "exit": code, "manifest": mpath, "manifest_sha": h,
+                   "covered": covered, "gaps": gaps, "note": note,
+                   "at": __import__("datetime").datetime.utcnow().isoformat() + "Z"},
+                  open(os.path.join(out, "dod.json"), "w"), indent=2)
+    except Exception:
+        pass
+
+def emit(as_json, code, covered, gaps, mpath, note):
+    write_receipt(mpath, code, covered, gaps, note)
     if as_json:
         print(json.dumps({"ok": code == 0, "covered": covered, "gaps": gaps, "note": note}, indent=2))
     else:

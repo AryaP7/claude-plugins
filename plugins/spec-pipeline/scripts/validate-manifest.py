@@ -11,6 +11,8 @@ Usage: validate-manifest.py <manifest.json> [--json] [--dread-threshold N]
 Exit 0 = clean (warnings allowed), 1 = errors, 2 = unreadable manifest.
 """
 import json, os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sp_graph import find_cycles, check_order, build_graph
 
 ERRORS, WARNINGS = [], []
 def err(m): ERRORS.append(m)
@@ -31,17 +33,33 @@ def parse_spec(path):
     """Pull scenario names (section 7) and MUST ids (section 8) out of the spec."""
     if not path or not os.path.isfile(path):
         return None, None
-    text = open(path, encoding="utf-8").read()
+    raw = open(path, encoding="utf-8").read()
+    # Scope to sections 7 and 8 so a Scenario line in the changelog or a fenced
+    # code block does not count as a declaration.
+    def section(n):
+        mm = re.search(rf"^##\s*{n}\.[^\n]*\n(.*?)(?=^##\s|\Z)", raw, re.M | re.S)
+        return mm.group(1) if mm else ""
+    text = section(7) or raw
+    mtext = section(8) or raw
     scen = set(m.group(1).strip() for m in
                re.finditer(r"^\s*[-*]?\s*\*\*Scenario:\*\*\s*(.+?)\s*$", text, re.M))
     musts = set(m.group(1).strip() for m in
-                re.finditer(r"^\s*[-*]\s*\*\*(M\d+)\*\*", text, re.M))
+                re.finditer(r"^\s*[-*]\s*\*\*(M\d+)\*\*", mtext, re.M))
     return scen, musts
 
 def main():
     args = [a for a in sys.argv[1:]]
     as_json = "--json" in args; args = [a for a in args if a != "--json"]
     thr = 30
+    for up in (os.path.dirname(os.path.abspath(args[0] if args else ".")),):
+        r = up
+        while r != os.path.dirname(r):
+            c = os.path.join(r, ".claude", "spec-pipeline.json")
+            if os.path.isfile(c):
+                try: thr = int(json.load(open(c)).get("dread_test_threshold", 30))
+                except Exception: pass
+                break
+            r = os.path.dirname(r)
     if "--dread-threshold" in args:
         i = args.index("--dread-threshold"); thr = int(args[i+1]); del args[i:i+2]
     if not args:
@@ -50,7 +68,7 @@ def main():
     m = load(mpath)
     root = os.path.dirname(os.path.abspath(mpath))
 
-    for k in ("spec_version", "feature", "modules", "build_order"):
+    for k in ("spec_version", "feature", "modules", "build_order", "must_requirements", "spec_file"):
         if k not in m: err(f"missing required top-level key: {k}")
     modules = m.get("modules") or []
     if not isinstance(modules, list) or not modules:
@@ -90,40 +108,18 @@ def main():
             elif d not in idset: err(f"module '{mid}' depends on unknown module '{d}'")
         graph[mid] = [d for d in deps if d in idset and d != mid]
 
-    # cycle detection (iterative DFS, reports the actual cycle)
-    WHITE, GREY, BLACK = 0, 1, 2
-    color = {n: WHITE for n in graph}
-    for start in graph:
-        if color[start] != WHITE: continue
-        stack = [(start, iter(graph[start]))]; color[start] = GREY; path = [start]
-        while stack:
-            node, it = stack[-1]
-            nxt = next(it, None)
-            if nxt is None:
-                color[node] = BLACK; stack.pop(); path.pop()
-            elif color.get(nxt) == GREY:
-                cyc = path[path.index(nxt):] + [nxt]
-                err("dependency cycle: " + " -> ".join(cyc)); color[node] = BLACK; stack.pop(); path.pop()
-            elif color.get(nxt) == WHITE:
-                color[nxt] = GREY; path.append(nxt); stack.append((nxt, iter(graph[nxt])))
+    for cyc in find_cycles(graph):
+        err("dependency cycle: " + " -> ".join(cyc))
 
-    # --- build_order is genuinely topological ---
     order = m.get("build_order") or []
-    if sorted(order) != sorted(ids):
-        missing = idset - set(order); extra = set(order) - idset
-        if missing: err(f"build_order omits module(s): {', '.join(sorted(missing))}")
-        if extra: err(f"build_order names unknown module(s): {', '.join(sorted(extra))}")
-        if len(order) != len(set(order)): err("build_order contains duplicates")
-    else:
-        pos = {mid: i for i, mid in enumerate(order)}
-        for mid, deps in graph.items():
-            for d in deps:
-                if pos[d] > pos[mid]:
-                    err(f"build_order is not topological: '{mid}' (position {pos[mid]}) "
-                        f"is built before its dependency '{d}' (position {pos[d]})")
+    for e in check_order(order, graph):
+        err(e)
 
     # --- MUST coverage, both directions ---
     must_defs = m.get("must_requirements") or []
+    if not must_defs:
+        err("must_requirements is empty -- a manifest with no stated requirements passes the "
+            "Definition-of-Done gate vacuously and proves nothing")
     declared = {}
     for r in must_defs:
         rid = r.get("id")

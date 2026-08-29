@@ -4,8 +4,7 @@ A Claude plugin marketplace. Works in **Cowork** and **Claude Code**.
 
 ## Install
 
-**Cowork** — Customize → Plugins → **+** → Add marketplace → paste `AryaP7/claude-plugins`,
-then install `spec-pipeline` from the list.
+**Cowork** — Customize → Plugins → **+** → Add marketplace → `AryaP7/claude-plugins`, then install `spec-pipeline`.
 
 **Claude Code**
 ```
@@ -13,43 +12,58 @@ then install `spec-pipeline` from the list.
 /plugin install spec-pipeline@claude-plugins
 ```
 
-## Plugins
+---
 
-### spec-pipeline
+## spec-pipeline v4
 
-Turns a feature idea into specified, threat-modelled, test-first code.
+Five layers, each with a deterministic gate, from a rough idea to committed code.
 
-| Command | Does |
-|---|---|
-| `/product-spec <idea>` | Attacks the premise, then writes a PRD, an architecture doc, ADRs, per-feature briefs, and a validated feature graph |
-| `/master-spec <feature>` | Interrogates the design, scores threats with STRIDE+DREAD, writes a spec and a validated build manifest |
-| `/build-spec <manifest>` | Builds it module by module, test-first, in an isolated git worktree |
-| `/spec-status` | Where the product and the build stand, what's blocked, what's next |
+```
+ROUGH IDEA
+  /discover     PRODUCT       why, who, goals with measurable targets      → PRD.md + product.manifest.json
+  /scope        PLANNING      features, MVP cut, dependency order          → scope.manifest.json + feature briefs
+  /architect    ARCHITECTURE  components, ADRs, constraint conflicts       → architecture.md + decisions/ + manifest
+  /master-spec  ENG SPEC      contracts, states, threats, MUSTs, scenarios → docs/specs/<slug>.{md,manifest.json}
+  /build-spec   EXECUTION     test-first build in an isolated worktree     → commits + a DoD receipt
+  /spec-status  —             where you are, what is broken, what is next
+```
 
-Rough idea → shipped code, with a script-enforced gate at every handoff. `/product-spec` emits a
-queue of `/master-spec --feature <id>` commands; each one inherits that feature's problem, persona,
-goal and acceptance signals, so the engineering spec starts from product intent.
+Each layer references the one above it by id, so one chain runs the whole way down:
 
-Three gates are scripts rather than instructions, so the model cannot talk its way past them:
+```
+goal → problem → feature → component → ADR → spec MUST → module → test → commit
+```
 
-- **`validate-product.py`** — traceability both ways, feature dependency cycles, goals with no
-  metric baseline or target, P0 features serving no goal, goals no feature delivers, risks with no
-  falsifiable invalidation signal, and an MVP that never had a cut made.
-- **`validate-manifest.py`** — dependency cycles, genuine topological build order, MUST↔scenario
-  coverage in both directions, spec↔manifest drift, and any threat scoring ≥30 DREAD with no
-  security test. `/build-spec` refuses to start against a manifest that fails.
-- **`validate-test-first.sh`** (PreToolUse) — denies writing an implementation file before its
-  test exists.
-- **`dod-verify.py`** — runs the suite, reads which tests actually *passed*, matches them to
-  every MUST. Exits 2 when it can't parse the runner, and that is treated as "not verified".
+`trace.py` walks that chain and reports every break. `bash tests/run.sh` proves it does.
 
-Stack-agnostic: TypeScript, JavaScript, Python, Go, and Rust are auto-detected into
-`.claude/spec-pipeline.json`, which is the whole tuning surface.
+### What is mechanically guaranteed
 
-Requires `git`, `jq`, `python3`. Nothing depends on the executable bit — every hook and skill
-invokes its script through `bash` or `python3`, so an API-created or Windows checkout still works.
+Every row has a test. If a claim is not in this list, it is not enforced.
 
-See [`plugins/spec-pipeline/README.md`](plugins/spec-pipeline/README.md) for details.
+- An implementation file cannot be written before a test for it exists — **including inside the build worktree**
+- A file that merely *looks* like a test does not satisfy the gate; it must declare a test case
+- The agent cannot disable its own gates by writing the config or state file
+- Corrupt or unreadable state **arms** the gate rather than disarming it
+- A build cannot be marked COMPLETE unless every module is done, nothing is blocked, and a passing DoD receipt exists
+- A manifest with no MUSTs is rejected instead of passing the Definition of Done vacuously
+- The PRD and the product manifest must declare the same personas, problems and goals
+- A metric target must be a quantity — `"better"` and `"TBD - to be determined"` are rejected
+- Every goal is delivered by a P0/P1 feature; every P0 traces to a goal
+- No dependency cycles; `build_order` is genuinely topological
+- A decision recorded as violating a constraint is a break, not a footnote
+- A fresh session reconstructs position from files, with no conversation history
+
+### What is model judgement
+
+Whether the problem is real · the persona credible · the metric realistic · the prioritisation sensible · the solution a fit · the assumption sound · the architecture appropriate · **whether a test asserts the behaviour its name claims**.
+
+`dod-verify.py` matches test *names*. A test named for a requirement that asserts nothing will pass the gate.
+
+### Not claimed
+
+Not "zero context drift" — what is prevented is drift *between artifacts*. Not "optimal token usage" — the pipeline costs more than asking a model to build the thing; what it buys is that the output matches the spec.
+
+Full detail, configuration and known weaknesses: [`plugins/spec-pipeline/README.md`](plugins/spec-pipeline/README.md)
 
 ## Licence
 

@@ -22,10 +22,12 @@ Manifest: `$ARGUMENTS`. You run as `build-engineer` in an isolated git worktree 
 
 ## Start
 ```bash
-bash ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.sh init $ARGUMENTS
+bash ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.sh init "$ARGUMENTS"
 ```
 
-This arms the hooks — they self-gate on an active build and no-op otherwise — and writes the build cursor into the shared git directory, so it survives deletion of this worktree. If the preflight shows a cursor already `IN_PROGRESS`, resume from `next module` instead of restarting.
+This arms the hooks and writes the build cursor into the shared git directory, so it survives deleting this worktree.
+
+**If it exits 2, a build is already in progress — that is not an error to route around.** Resume it: build the module printed by `spec-state.sh current`. Pass `--force` only when the user has explicitly said to discard the previous cursor.
 
 ## Loop
 
@@ -33,7 +35,7 @@ Build strictly in the manifest's `build_order`, one module at a time. Full proce
 
 Per module, in order:
 
-1. **Ground** — `spec-slice.sh <spec_file> <spec_sections…>` for just that module's sections. Never load the whole spec.
+1. **Ground** — `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/ctx.py module <module-id> $ARGUMENTS` returns that module's requirements, scenarios, governing decisions and the spec sections to read — cached, capped, and scoped to this module alone. Use `spec-slice.sh` only if you need a section's full prose. Never load the whole spec.
 2. **Types** — write types/schemas to an exempt path. Typecheck clean before continuing.
 3. **Test** — one test per `bdd_scenarios` entry, named with the scenario string verbatim, asserting its Given/When/Then. The `PreToolUse` hook denies the implementation write until this file exists.
 4. **Implement** — complete code. `TODO`, `NotImplemented`, and stub returns are build failures, not progress.
@@ -43,11 +45,13 @@ Per module, in order:
 ## Finish
 
 ```bash
-python3 ${CLAUDE_PLUGIN_ROOT}/scripts/dod-verify.py $ARGUMENTS
+python3 ${CLAUDE_PLUGIN_ROOT}/scripts/dod-verify.py "$ARGUMENTS" && \
 bash ${CLAUDE_PLUGIN_ROOT}/scripts/spec-state.sh finish
 ```
 
-`dod-verify.py` runs the suite and matches actually-passing test names against every MUST in the manifest. It exits 2 when it cannot parse the runner's output — that is **not** a pass. Report the build complete only after it exits 0, and quote its output rather than summarizing it.
+`dod-verify.py` runs the suite, matches actually-passing test names against every MUST, and writes a receipt. `spec-state.sh finish` **refuses** unless every module in `build_order` is complete, nothing is blocked, and that receipt records a pass — so a failed DoD cannot produce a COMPLETE build. Exit 2 means it could not parse the runner: **not** a pass.
+
+Quote the output rather than summarising it. Then mark the feature built in `docs/product/scope.manifest.json` (`spec_status: "built"`) if this spec came from one, and run `trace.py` to confirm the chain closes.
 
 Then tell the user how to land the work: the worktree path, the commits in it, and that deleting the worktree discards everything if they would rather start over.
 

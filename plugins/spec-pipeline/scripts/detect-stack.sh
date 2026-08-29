@@ -22,8 +22,8 @@ pkg_has() { [[ -f "$ROOT/package.json" ]] && jq -e --arg k "$1" \
   '((.devDependencies // {}) + (.dependencies // {})) | has($k)' "$ROOT/package.json" >/dev/null 2>&1; }
 
 stack=unknown; exts='[]'; typecheck=""; test_file=""; test_all=""; test_json=""; reporter=""; tc_requires=""
-src='["src","lib","app"]'; tests='["tests","test","__tests__","spec"]'
-exempt='["/types/","/schemas/","/models/","/interfaces/",".d.ts"]'
+src='["src","lib","app"]'; tests='["tests","test","__tests__"]'
+exempt='["types","schemas","models","interfaces"]'
 patterns='["{dir}/{stem}.test.{ext}","{dir}/{stem}.spec.{ext}","{dir}/__tests__/{stem}.test.{ext}","{dir}/__tests__/{stem}.spec.{ext}","tests/{stem}.test.{ext}","test/{stem}.test.{ext}"]'
 
 if has tsconfig.json || pkg_has typescript; then
@@ -43,27 +43,28 @@ if [[ "$stack" == "typescript" || "$stack" == "javascript" ]]; then
     test_json='npx --no-install jest --json'; reporter=jest
   else
     test_all='npm test --silent'; reporter=none
+    echo "spec-pipeline: neither vitest nor jest found. dod-verify cannot read pass/fail from 'npm test'; set test_json_cmd and test_reporter in .claude/spec-pipeline.json before building." >&2
   fi
 elif has pyproject.toml || has setup.py || has requirements.txt || has setup.cfg; then
   stack=python; exts='["py"]'
   src='["src","app","lib"]'; tests='["tests","test"]'
-  exempt='["/types/","/schemas/","/models/","__init__.py"]'
+  exempt='["types","schemas","models"]'
   patterns='["{dir}/test_{stem}.{ext}","tests/test_{stem}.{ext}","test/test_{stem}.{ext}","{dir}/{stem}_test.{ext}","tests/{stem}_test.{ext}"]'
   command -v mypy >/dev/null 2>&1 && typecheck='mypy --no-error-summary .' || typecheck='python -m compileall -q {file}'
   test_file='python -m pytest -q --no-header {file}'; test_all='python -m pytest -q --no-header'
   test_json='python -m pytest -q --no-header -rA'; reporter=pytest
 elif has go.mod; then
   stack=go; exts='["go"]'
-  src='["."]'; tests='["."]'; exempt='["/types/","/models/"]'
+  src='["."]'; tests='["."]'; exempt='["types","models"]'
   patterns='["{dir}/{stem}_test.{ext}"]'
   typecheck='go build ./...'; tc_requires='go.mod'; test_file='go test ./$(dirname {file})/...'
   test_all='go test ./...'; test_json='go test -json ./...'; reporter=gotest
 elif has Cargo.toml; then
   stack=rust; exts='["rs"]'
-  src='["src"]'; tests='["tests"]'; exempt='["/types/","/models/","mod.rs"]'
+  src='["src"]'; tests='["tests"]'; exempt='["types","models"]'
   patterns='["tests/{stem}.{ext}","{dir}/{stem}_test.{ext}"]'
   typecheck='cargo check --quiet'; tc_requires='Cargo.toml'; test_file='cargo test --quiet'
-  test_all='cargo test --quiet'; test_json='cargo test --quiet -- --format json -Z unstable-options'; reporter=cargo
+  test_all='cargo test --quiet'; test_json='cargo test -- --format json -Z unstable-options'; reporter=cargo
 fi
 
 mkdir -p "$ROOT/.claude"
@@ -72,14 +73,14 @@ jq -n \
   --arg typecheck "$typecheck" --arg tc_requires "$tc_requires" --arg test_file "$test_file" \
   --arg test_all "$test_all" --arg test_json "$test_json" \
   --argjson source_exts "$exts" --argjson source_roots "$src" \
-  --argjson test_roots "$tests" --argjson exempt "$exempt" --argjson patterns "$patterns" '{
+  --argjson test_roots "$tests" --argjson exempt_dirs "$exempt" --argjson patterns "$patterns" '{
     version: $version,
     stack: $stack,
     enabled: true,
     source_roots: $source_roots,
     source_exts: $source_exts,
     test_roots: $test_roots,
-    exempt_path_patterns: $exempt,
+    exempt_dirs: $exempt_dirs,
     test_name_patterns: $patterns,
     typecheck_cmd: $typecheck,
     typecheck_requires: $tc_requires,

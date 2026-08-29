@@ -1,64 +1,134 @@
 #!/usr/bin/env bash
-# Durable build cursor. Lives in the COMMON git dir, so it survives deletion of
-# the isolated worktree the build runs in (v2 kept it inside the worktree, where
-# it died with the thing it was supposed to help you recover from).
+# Durable build cursor and the gates around it.
 #
-#   spec-state.sh init <manifest>       start/resume a build
-#   spec-state.sh show                  print current state (or "{}")
-#   spec-state.sh done <module>         mark a module complete
-#   spec-state.sh fail <module>         increment retry counter, print the count
-#   spec-state.sh block <module> <why>  mark blocked + cascade to dependents
-#   spec-state.sh finish                mark build COMPLETE (disarms the hooks)
+# v3 bugs fixed: `init` wiped the cursor it existed to protect; `finish` set
+# COMPLETE unconditionally (a failed DoD still produced a COMPLETE build, which
+# then disarmed both hooks); the retry cap was prose only; writes were unlocked
+# and crossed filesystems; the cascade was capped at 8 hops.
+#
+#   init <manifest> [--force]   start a build (refuses to clobber one in progress)
+#   resume                      print the in-flight manifest, or empty
+#   show | current              state / next buildable module
+#   done <m> | fail <m>         advance; `fail` exits 3 at the retry cap
+#   block <m> <why>             mark blocked and cascade to dependents
+#   finish                      GATE: refuses unless complete, unblocked, DoD passed
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$DIR/sp-common.sh"
-sp_require_jq || exit 1
-S="$(sp_state_dir)"; mkdir -p "$S"; F="$S/active.json"
+command -v jq >/dev/null 2>&1 || { echo "spec-state: jq is required" >&2; exit 1; }
+
+S="$(sp_state_dir)"; mkdir -p "$S"
+F="$S/active.json"; DODF="$S/dod.json"
+CAP=$(sp_cfg '.retry_cap' '3')
 cmd="${1:-show}"
+
+# Atomic, locked write. tmp lives in the state dir so mv is a rename, not a copy.
+write_state() { # write_state <jq-filter> [jq args...]
+  local filter="$1"; shift
+  local tmp; tmp=$(mktemp "$S/.active.XXXXXX")
+  if command -v flock >/dev/null 2>&1; then
+    ( flock 9
+      jq "$@" "$filter" "$F" > "$tmp" && mv -f "$tmp" "$F"
+    ) 9>"$S/.lock"
+  else
+    jq "$@" "$filter" "$F" > "$tmp" && mv -f "$tmp" "$F"
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+}
+need_state() { [[ -f "$F" ]] || { echo "spec-state: no build in progress (run init)" >&2; exit 1; }; }
 
 case "$cmd" in
   init)
-    man="${2:?manifest path required}"
+    man="${2:?manifest path required}"; force="${3:-}"
+    if [[ -f "$F" && "$(jq -r '.status // empty' "$F" 2>/dev/null)" == "IN_PROGRESS" && "$force" != "--force" ]]; then
+      echo "spec-state: a build is already IN_PROGRESS for $(jq -r '.manifest' "$F")." >&2
+      echo "Resume it (build the module printed by 'current'), or pass --force to discard its cursor." >&2
+      jq -c '{status,manifest,completed:(.completed_modules//[]|length),blocked:(.blocked//{}|keys)}' "$F" >&2
+      exit 2
+    fi
+    rm -f "$DODF"
     jq -n --arg m "$man" --arg t "$(date -u +%FT%TZ)" \
-      '{status:"IN_PROGRESS", manifest:$m, started:$t, completed_modules:[], failed_retries:{}, blocked:{}, current:null}' > "$F"
+      '{status:"IN_PROGRESS", manifest:$m, started:$t, completed_modules:[],
+        failed_retries:{}, blocked:{}, current:null}' > "$F"
     cat "$F" ;;
-  show) [[ -f "$F" ]] && cat "$F" || echo '{}' ;;
+
+  resume) [[ -f "$F" ]] && jq -r 'select(.status=="IN_PROGRESS").manifest // empty' "$F" || true ;;
+  show)   [[ -f "$F" ]] && cat "$F" || echo '{}' ;;
+
   current)
+    [[ -f "$F" ]] || { echo ""; exit 0; }
     man=$(jq -r '.manifest // empty' "$F" 2>/dev/null)
     [[ -f "$man" ]] || { echo ""; exit 0; }
     jq -r --slurpfile s "$F" '
-      .build_order[] as $m
-      | select(($s[0].completed_modules // []) | index($m) | not)
-      | select((($s[0].blocked // {}) | has($m)) | not)
-      | $m' "$man" | head -1 ;;
+      ($s[0].completed_modules // []) as $done | ($s[0].blocked // {}) as $bl
+      | .build_order[] | select(($done | index(.)) | not) | select(($bl | has(.)) | not)' "$man" | head -1 ;;
+
   done)
-    m="${2:?module}"; tmp=$(mktemp)
-    jq --arg m "$m" '.completed_modules = ((.completed_modules // []) + [$m] | unique)
-                     | .failed_retries[$m] = 0 | .current = null' "$F" > "$tmp" && mv "$tmp" "$F"; cat "$F" ;;
+    need_state; m="${2:?module}"
+    n=$(jq -r --arg m "$m" '.failed_retries[$m] // 0' "$F")
+    if (( n >= CAP )); then
+      echo "spec-state: '$m' has $n failed attempts (cap $CAP) and must be blocked, not completed." >&2
+      exit 3
+    fi
+    write_state '.completed_modules = ((.completed_modules // []) + [$m] | unique)
+                 | .failed_retries[$m] = 0 | .current = null' --arg m "$m"
+    cat "$F" ;;
+
   fail)
-    m="${2:?module}"; tmp=$(mktemp)
-    jq --arg m "$m" '.failed_retries[$m] = ((.failed_retries[$m] // 0) + 1)' "$F" > "$tmp" && mv "$tmp" "$F"
-    jq -r --arg m "$m" '.failed_retries[$m]' "$F" ;;
+    need_state; m="${2:?module}"
+    write_state '.failed_retries[$m] = ((.failed_retries[$m] // 0) + 1)' --arg m "$m"
+    n=$(jq -r --arg m "$m" '.failed_retries[$m]' "$F")
+    echo "$n"
+    if (( n >= CAP )); then
+      echo "spec-state: '$m' has reached the retry cap ($CAP). Reset to the last green commit and run: spec-state.sh block $m \"<reason>\"" >&2
+      exit 3
+    fi ;;
+
   block)
-    m="${2:?module}"; why="${3:-retry cap reached}"; man=$(jq -r '.manifest // empty' "$F")
-    tmp=$(mktemp); jq --arg m "$m" --arg w "$why" '.blocked[$m] = $w' "$F" > "$tmp" && mv "$tmp" "$F"
-    # cascade: anything transitively depending on a blocked module is blocked too
+    need_state; m="${2:?module}"; why="${3:-retry cap reached}"
+    man=$(jq -r '.manifest // empty' "$F")
+    write_state '.blocked[$m] = $w' --arg m "$m" --arg w "$why"
     if [[ -f "$man" ]]; then
-      for _ in 1 2 3 4 5 6 7 8; do
+      total=$(jq -r '.modules | length' "$man" 2>/dev/null || echo 0)
+      for ((i=0; i<total+1; i++)); do
         deps=$(jq -r --slurpfile s "$F" '
           ($s[0].blocked // {}) as $bl
-          | [ .modules[] | . as $m
-              | select(($bl | has($m.id)) | not)
-              | select(($m.depends_on // []) | any(. as $d | $bl | has($d)))
-              | $m.id ] | .[]' "$man")
+          | [ .modules[] | . as $m | select(($bl | has($m.id)) | not)
+              | select(($m.depends_on // []) | any(. as $d | $bl | has($d))) | $m.id ] | .[]' "$man")
         [[ -z "$deps" ]] && break
-        while read -r d; do [[ -z "$d" ]] && continue
-          tmp=$(mktemp); jq --arg m "$d" --arg w "blocked by upstream module" '.blocked[$m]=$w' "$F" > "$tmp" && mv "$tmp" "$F"
+        while read -r d; do
+          [[ -z "$d" ]] && continue
+          write_state '.blocked[$m] = $w' --arg m "$d" --arg w "blocked by upstream module"
         done <<< "$deps"
       done
     fi
     cat "$F" ;;
+
   finish)
-    tmp=$(mktemp); jq '.status = "COMPLETE" | .finished = (now|todate)' "$F" > "$tmp" && mv "$tmp" "$F"; cat "$F" ;;
+    need_state
+    man=$(jq -r '.manifest // empty' "$F"); fail=0
+    nblocked=$(jq -r '(.blocked // {}) | length' "$F")
+    if (( nblocked > 0 )); then
+      echo "REFUSED: $nblocked module(s) blocked: $(jq -r '(.blocked//{})|keys|join(", ")' "$F")" >&2; fail=1
+    fi
+    if [[ -f "$man" ]]; then
+      missing=$(jq -r --slurpfile s "$F" '
+        ($s[0].completed_modules // []) as $done
+        | [ .build_order[] | select(($done | index(.)) | not) ] | join(", ")' "$man")
+      if [[ -n "$missing" ]]; then echo "REFUSED: module(s) not completed: $missing" >&2; fail=1; fi
+    else
+      echo "REFUSED: manifest not readable at '$man'" >&2; fail=1
+    fi
+    if [[ ! -f "$DODF" ]]; then
+      echo "REFUSED: no Definition-of-Done receipt. Run dod-verify.py against the manifest first." >&2; fail=1
+    elif [[ "$(jq -r '.ok // false' "$DODF" 2>/dev/null)" != "true" ]]; then
+      echo "REFUSED: the DoD receipt records a failure (exit $(jq -r '.exit // "?"' "$DODF")). The build is not done." >&2; fail=1
+    fi
+    if (( fail )); then
+      echo "Build remains IN_PROGRESS. The gates stay armed." >&2; exit 4
+    fi
+    write_state '.status = "COMPLETE" | .finished = $t' --arg t "$(date -u +%FT%TZ)"
+    cat "$F" ;;
+
   *) echo "unknown command: $cmd" >&2; exit 1 ;;
 esac

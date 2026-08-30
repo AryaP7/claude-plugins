@@ -54,6 +54,16 @@ TAUTOLOGY = [
      "comparing a literal with itself asserts nothing"),
 ]
 
+# Assertions that only establish existence. A test whose ONLY assertion is one of
+# these passes whenever the code returns anything at all, including a wrong answer.
+WEAK_ONLY = re.compile(
+    r"\.to(BeDefined|BeTruthy|BeFalsy|BeNull|BeUndefined)\s*\(\s*\)|"
+    r"assertIsNotNone\s*\(|assertIsNone\s*\(|\bassert\s+\w+\s+is\s+not\s+None\b")
+STRONG_ASSERT = re.compile(
+    r"\.to(Be|Equal|StrictEqual|Contain|Match|HaveLength|HaveBeenCalledWith|Throw|BeCloseTo|"
+    r"BeGreaterThan|BeLessThan)\s*\(\s*[^)\s]|assertEqual\s*\(|assertRaises\s*\(|"
+    r"\bassert\s+[^\n]*(==|!=|<|>|\bin\b|\bis\s+(True|False))|assert_eq!|t\.(Error|Fatal)")
+
 SKIP_RE = re.compile(r"\b(it|test|describe)\.(skip|todo)\s*\(|@(pytest\.mark\.)?skip|t\.Skip\s*\(|#\[ignore\]")
 
 
@@ -104,9 +114,37 @@ def check_file(path, module_path=None):
             problems.append((f"{label}: is skipped, so it proves nothing", "error")); continue
         if not ASSERT_RE.search(body):
             problems.append((f"{label}: contains no assertion", "error")); continue
+        weak = False
         for rx, why in TAUTOLOGY:
             if rx.search(body):
-                problems.append((f"{label}: {why}", "error")); break
+                problems.append((f"{label}: {why}", "error")); weak = True; break
+        if weak:
+            continue
+        # existence-only: passes whenever the code returns anything, right or wrong
+        if WEAK_ONLY.search(body) and not STRONG_ASSERT.search(body):
+            problems.append((f"{label}: asserts only that a value exists, never what it is — this "
+                             f"passes for a wrong answer as readily as a right one", "error"))
+            continue
+        # The assertion must involve the module under test. Only symbols imported
+        # FROM that module count -- `expect` and `it` come from the test framework and
+        # would otherwise make every test look like it touches the code.
+        if module_path:
+            stem = os.path.splitext(os.path.basename(module_path))[0]
+            names = set()
+            for m2 in re.finditer(
+                    r"import\s*\{([^}]*)\}\s*from\s*[\"'][^\"']*\b" + re.escape(stem) + r"[\"']", text):
+                names |= {n.strip().split(" as ")[-1].strip() for n in m2.group(1).split(",") if n.strip()}
+            for m2 in re.finditer(
+                    r"(?:from\s+[\w.]*\b" + re.escape(stem) + r"\s+import\s+([\w, \t]+)"
+                    r"|const\s*\{([^}]*)\}\s*=\s*require\([\"'][^\"']*\b" + re.escape(stem) + r")", text):
+                grp = m2.group(1) or m2.group(2) or ""
+                names |= {n.strip() for n in grp.split(",") if n.strip()}
+            if names:
+                touched = any(re.search(rf"\b{re.escape(n)}\b", body) for n in names)
+                if not touched:
+                    problems.append((f"{label}: imports {', '.join(sorted(names))} from {stem} but the "
+                                     f"test body never uses any of them — it exercises unrelated code",
+                                     "error"))
 
     # does the test reference the module it claims to cover?
     if module_path:

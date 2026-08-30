@@ -1,7 +1,7 @@
 {
   "name": "spec-pipeline",
   "displayName": "Spec Pipeline",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Adversarial spec generation and test-first build execution, gated by a validated build manifest.",
   "keywords": ["spec", "tdd", "threat-model", "stride", "dread", "manifest"],
   "hooks": "./hooks/hooks.json"

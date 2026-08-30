@@ -87,7 +87,7 @@ def main():
 
     # ---- typed claims -------------------------------------------------------
     for cid, c in claims.items():
-        for msg, sev in C.claim_problems(c):
+        for msg, sev in C.claim_problems(c) + C.evidence_specificity(c):
             (err if sev == "error" else warn)(msg)
         for ref in (c.get("supports") or []) + (c.get("blocks") or []):
             if ref not in goals and ref not in problems and ref not in opportunities:
@@ -150,6 +150,8 @@ def main():
     # ---- problems ----
     for pid, p in problems.items():
         if blank(p.get("statement")): err(f"{pid} has no statement")
+        for msg, sev in C.problem_problems(p):
+            (err if sev == "error" else warn)(msg)
         for x in p.get("personas") or []:
             if x not in personas: err(f"{pid} references unknown persona '{x}'")
         if not (p.get("personas") or []): warn(f"{pid} names no persona — whose problem is it?")
@@ -191,6 +193,8 @@ def main():
         if tgt.strip() and not QUANTITY.search(tgt):
             err(f"{gid} target '{tgt}' is not a quantity — state a number with its unit "
                 f"(e.g. '45%', 'under 8%', '500 users')")
+        for msg, sev in C.metric_plausibility(gid, mt):
+            (err if sev == "error" else warn)(msg)
         nm = str(mt.get("name", ""))
         if nm and VAGUE.search(nm) and not re.search(r"\d", nm):
             warn(f"{gid} metric name '{nm}' is vague — name the observable event you will count")

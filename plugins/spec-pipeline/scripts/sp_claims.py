@@ -191,3 +191,69 @@ def uncertainty_ranking(claims):
                        "falsified_by": c.get("falsified_by", ""),
                        "cheapest_test": c.get("cheapest_test", "")})
     return sorted(ranked, key=lambda x: -x["risk"])
+
+
+# --- solution-first detection ----------------------------------------------
+# The classic product failure: a solution written in the problem field. "We should
+# use a knowledge graph" is a decision about implementation, not a statement of what
+# hurts. Narrow on purpose -- it fires on imperative solution language, not on a
+# problem that happens to mention a technology.
+SOLUTION_AS_PROBLEM = re.compile(
+    r"^\s*(we (should|need to|must|will)\s+(use|build|adopt|implement|create|add|migrate|switch)"
+    r"|use\s+(a|an|the)\s+\w+|build\s+(a|an|the)\s+\w+|implement\s+(a|an|the)?\s*\w+"
+    r"|add\s+(a|an|the)\s+\w+|there is no\s+\w+\s+(yet|for)"
+    r"|(users?|people|they)\s+(need|want)s?\s+(a|an|the)\s+\w+)", re.I)
+
+def problem_problems(pr):
+    """Deterministic checks on a problem statement."""
+    out = []
+    pid = pr.get("id", "?")
+    stmt = str(pr.get("statement", "")).strip()
+    if stmt and SOLUTION_AS_PROBLEM.match(stmt):
+        out.append((f"{pid} states a solution, not a problem: \"{stmt[:70]}\". A problem says what "
+                    f"hurts and for whom; the solution belongs in a SOL option so alternatives can "
+                    f"be compared against it.", "error"))
+    return out
+
+
+# --- implausible metric movement -------------------------------------------
+PCT = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+def metric_plausibility(gid, metric):
+    """A target far above its baseline is not wrong, but it is a claim, and one that
+    should carry a reason. Ratios only: no opinion about what number is achievable."""
+    out = []
+    base_s, tgt_s = str(metric.get("baseline", "")), str(metric.get("target", ""))
+    if "unknown" in base_s.lower():
+        return out
+    b, t = PCT.search(base_s), PCT.search(tgt_s)
+    if not (b and t):
+        return out
+    bv, tv = float(b.group(1)), float(t.group(1))
+    if bv <= 0:
+        return out
+    ratio = tv / bv
+    if ratio >= 5:
+        out.append((f"{gid} targets {tgt_s} from a baseline of {base_s} — a {ratio:.0f}x movement. "
+                    f"State what makes that reachable, or set a target you would actually bet on.",
+                    "error"))
+    elif ratio >= 3:
+        out.append((f"{gid} targets a {ratio:.0f}x movement ({base_s} to {tgt_s}); large jumps need "
+                    f"a stated mechanism", "warning"))
+    return out
+
+
+# --- evidence specificity ---------------------------------------------------
+SPECIFIC = re.compile(r"\d|\b(n\s*=|interview|survey|ticket|log|cohort|analytics|dashboard|"
+                      r"experiment|a/b|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|20\d\d)\b", re.I)
+
+def evidence_specificity(c):
+    out = []
+    if str(c.get("type", "")).upper() != "EVIDENCE":
+        return out
+    src = str(c.get("source", "")).strip()
+    if src and not SPECIFIC.search(src):
+        out.append((f"{c.get('id')} is typed EVIDENCE but its source \"{src}\" carries no specifics "
+                    f"(a count, a date, a named artifact). Unspecific evidence is not checkable "
+                    f"later by anyone, including you.", "warning"))
+    return out

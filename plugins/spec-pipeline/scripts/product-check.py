@@ -95,6 +95,14 @@ def main():
     if goals and undelivered:
         blockers.append(f"goal(s) nothing delivers: {', '.join(undelivered[:5])}")
 
+    # --- decisions resting on collapsed evidence ------------------------------
+    for did, cid, msg in C.stale_claims(claims, decs):
+        blockers.append(f"STALE: {msg}")
+    contradicted = [c.get("id") for c in claims
+                    if str(c.get("validation_status", "")).upper() == "CONTRADICTED"]
+    if contradicted:
+        signals.append(f"contradicted claims: {', '.join(contradicted[:5])}")
+
     # --- contradictions ------------------------------------------------------
     contras = C.find_contradictions(decs, feats)
     for _, _, msg in contras:
@@ -112,10 +120,15 @@ def main():
     elif top and top["confidence"] < 0.4 and top["depends"] >= 2:
         posture, why = "VALIDATE", (f"{top['id']} is load-bearing ({top['depends']} things depend on it) "
                                     f"and held at {top['confidence']:.0%} confidence.")
-    elif len(blockers) >= 4:
-        posture, why = "VALIDATE", f"{len(blockers)} structural problems remain in the product definition."
+    elif any(b.startswith("STALE:") for b in blockers):
+        posture, why = "VALIDATE", ("A decision rests on evidence that has since been contradicted. "
+                                    "Re-examine the decision before building on it.")
     elif blockers:
-        posture, why = "BUILD", ("Defensible, with caveats to fix as you go. Nothing below is fatal.")
+        # Every blocker is a structural defect, not a stylistic quibble: a goal nothing
+        # delivers, a P0 with no goal, an MVP that was never cut, an unfalsifiable belief.
+        # Recommending BUILD over one of those is how a plan ships its own gaps.
+        posture, why = "VALIDATE", (f"{len(blockers)} structural problem(s) in the definition. "
+                                    f"Each is cheap to fix now and expensive to discover mid-build.")
     else:
         posture, why = "BUILD", "Problem, evidence, scope and goals hold together."
 

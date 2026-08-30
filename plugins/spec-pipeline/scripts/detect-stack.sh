@@ -67,6 +67,35 @@ elif has Cargo.toml; then
   test_all='cargo test --quiet'; test_json='cargo test -- --format json -Z unstable-options'; reporter=cargo
 fi
 
+# Default roots miss common layouts (server/, api/, handlers/, pages/, cmd/), and a
+# root that is not listed gets ZERO enforcement with no warning. Infer from what is
+# actually on disk and union it with the defaults.
+if [[ -n "$exts" && "$exts" != "[]" ]]; then
+  inferred=$(python3 - "$ROOT" "$exts" "$src" <<'PYD'
+import json, os, sys
+root, exts, defaults = sys.argv[1], set(json.loads(sys.argv[2])), json.loads(sys.argv[3])
+SKIP = {".git", "node_modules", "dist", "build", "out", "target", "vendor", "coverage",
+        "docs", "doc", "examples", "example", "scripts", "tests", "test", "__tests__",
+        ".claude", ".venv", "venv", "__pycache__", ".next", ".cache"}
+found = set(defaults)
+try:
+    for entry in sorted(os.listdir(root)):
+        full = os.path.join(root, entry)
+        if not os.path.isdir(full) or entry.startswith(".") or entry in SKIP:
+            continue
+        for dirpath, dirnames, files in os.walk(full):
+            dirnames[:] = [d for d in dirnames if d not in SKIP]
+            if any(f.rsplit(".", 1)[-1] in exts for f in files
+                   if "." in f and not any(m in f for m in (".test.", ".spec."))):
+                found.add(entry); break
+except OSError:
+    pass
+print(json.dumps(sorted(found)))
+PYD
+) || inferred="$src"
+  [[ -n "$inferred" ]] && src="$inferred"
+fi
+
 mkdir -p "$ROOT/.claude"
 jq -n \
   --arg version "3.0" --arg stack "$stack" --arg reporter "$reporter" \

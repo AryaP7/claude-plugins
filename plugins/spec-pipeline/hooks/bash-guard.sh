@@ -57,7 +57,14 @@ if [[ "$MODE" == "pre" ]]; then
       sp_deny "PROTECTED FILE: this command writes a file that arms the spec-pipeline gates (.claude/spec-pipeline.json or the build state). Those cannot be modified from inside a build. If the stack configuration is genuinely wrong, stop and tell the user what needs to change."
     fi
   fi
-  # Fingerprint before the command runs.
+  # Rolling baseline: before overwriting the snapshot, sweep for anything that
+  # landed since the last post ran -- a backgrounded or detached write completes
+  # after PostToolUse samples, so it is caught on the NEXT command instead of never.
+  if [[ -f "$SNAP" ]]; then
+    LATE=$(mktemp); sp_source_state "$ROOT" > "$LATE" 2>/dev/null || true
+    comm -13 <(sort "$SNAP") <(sort "$LATE") | cut -f1 > "$STATE/.late-arrivals" 2>/dev/null || true
+    rm -f "$LATE"
+  fi
   sp_source_state "$ROOT" > "$SNAP" 2>/dev/null || true
   exit 0
 fi
@@ -69,13 +76,41 @@ fi
 NOW=$(mktemp); sp_source_state "$ROOT" > "$NOW" 2>/dev/null || { rm -f "$NOW"; exit 0; }
 
 changed=$(comm -13 <(sort "$SNAP") <(sort "$NOW") | cut -f1 | sort -u)
+# files that disappeared: deleting an implementation is a mutation too
+gone=$(comm -23 <(sort "$SNAP") <(sort "$NOW") | cut -f1 | sort -u)
+# Advance the baseline to the post-command state. Without this, whatever this command
+# created is still "new" relative to the stale snapshot and gets re-reported on the
+# NEXT command -- which flagged unrelated build output as a source mutation.
+cp -f "$NOW" "$SNAP" 2>/dev/null || true
 rm -f "$NOW"
-[[ -n "$changed" ]] || exit 0
+# fold in anything that landed after the previous command's post hook
+if [[ -s "$STATE/.late-arrivals" ]]; then
+  changed=$(printf '%s\n%s' "$changed" "$(cat "$STATE/.late-arrivals")" | sed '/^$/d' | sort -u)
+  : > "$STATE/.late-arrivals"
+fi
+# a pure deletion adds nothing, so this must consider both directions
+[[ -n "$changed" || -n "$gone" ]] || exit 0
 
-violations=""; checked=0
-while IFS= read -r rel; do
-  [[ -z "$rel" ]] && continue
+violations=""; checked=0; seen_outside=""
+while IFS= read -r rel_esc; do
+  [[ -z "$rel_esc" ]] && continue
+  # paths are escaped in the fingerprint; decode before touching the filesystem
+  # a source file living outside every configured root: not gated at all
+  if [[ "$rel_esc" == OUTSIDE:* ]]; then
+    od=$(printf '%b' "${rel_esc#OUTSIDE:}"); od="${od%%/*}"
+    case "$seen_outside" in *"|$od|"*) continue ;; esac
+    seen_outside="${seen_outside}|$od|"
+    violations+="$od/"$'\t'"source files live in '$od/', which is not a configured source root, so the test-first gate never sees them. Add '$od' to source_roots in .claude/spec-pipeline.json (or re-run detect-stack.sh --force)."$'\n'
+    continue
+  fi
+  rel=$(printf '%b' "${rel_esc//\\\\/\\}")
   checked=$((checked+1))
+  # a symlink appearing inside a source root is always worth recording: it can
+  # point an implementation in from outside the gated tree
+  if [[ -L "$ROOT/$rel" ]]; then
+    violations+="$rel_esc"$'\t'"a symlink was created inside a source root; the file it points at is not gated by the test-first hook"$'\n'
+    continue
+  fi
   [[ -f "$ROOT/$rel" ]] || continue
   # A file identical to its committed state was already gated before it was
   # committed, so restoring it is not a violation -- this is what keeps
@@ -89,8 +124,22 @@ while IFS= read -r rel; do
     fi
   fi
   reason=$(sp_gate_reason "$ROOT" "$rel") || continue
-  violations+="$rel"$'\t'"$reason"$'\n'
+  reason=${reason//$'\n'/ }          # the reason embeds the path; keep the record one line
+  violations+="$rel_esc"$'\t'"$reason"$'\n'
 done <<< "$changed"
+
+# deletions of gated implementation files
+while IFS= read -r g_esc; do
+  [[ -z "$g_esc" || "$g_esc" == OUTSIDE:* ]] && continue
+  g=$(printf '%b' "${g_esc//\\\\/\\}")
+  [[ -f "$ROOT/$g" ]] && continue
+  # only implementation files: deleting a test, a type file or a fixture is not this
+  sp_is_gated_path "$g" || continue
+  if git -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1 && \
+     git -C "$ROOT" ls-files --error-unmatch -- "$g" >/dev/null 2>&1; then
+    violations+="$g_esc"$'\t'"a tracked implementation file was deleted from the shell; if that is intended, remove its test and its module entry from the manifest too"$'\n'
+  fi
+done <<< "$gone"
 
 [[ -n "$violations" ]] || exit 0
 

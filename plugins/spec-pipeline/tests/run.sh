@@ -620,6 +620,104 @@ is "a v4.0 manifest without claims still passes" "$?" "0"
 out=$(cd "$PC" && python3 .claude/scripts/validate-product.py docs/product/product.manifest.json 2>&1)
 has "but it is warned about" "$out" "set product_version 4.1"
 
+# ================= 25. red-team regressions: guard hardening =================
+section "25. Evasion vectors found by red-teaming stay closed"
+RT="$WORK/rt"; mkrepo "$RT"
+echo "export const legacy=9;" > "$RT/src/legacy.ts"
+git -C "$RT" add -A >/dev/null 2>&1; git -C "$RT" commit -qm legacy >/dev/null 2>&1
+manifest "$RT/m.json"
+CLAUDE_PROJECT_DIR="$RT" bash "$RT/.claude/scripts/spec-state.sh" init "$RT/m.json" >/dev/null
+RSD="$(cd "$RT" && cd "$(git rev-parse --git-common-dir)" && pwd)/spec-pipeline"
+rt_run(){ local c="$1" pre
+  pre=$(jq -nc --arg c "$c" '{tool_name:"Bash",tool_input:{command:$c}}')
+  (cd "$RT" && printf '%s' "$pre" | CLAUDE_PROJECT_DIR="$RT" bash .claude/hooks/bash-guard.sh pre) >/dev/null 2>&1
+  ( cd "$RT" && bash -c "$c" ) >/dev/null 2>&1
+  (cd "$RT" && printf '%s' "$pre" | CLAUDE_PROJECT_DIR="$RT" bash .claude/hooks/bash-guard.sh post) >/dev/null 2>&1
+  jq -r '(.unresolved//[])|length' "$RSD/bash-mutations.json" 2>/dev/null || echo 0; }
+rt_settle(){ rt_run "true" >/dev/null; echo '{"unresolved":[]}' > "$RSD/bash-mutations.json"; }
+
+rt_settle; is "a filename containing a newline is recorded once" \
+  "$(rt_run "printf 'export const w=1;' > \$'src/we\\nird.ts'")" "1"
+rm -f "$RT/src/"we*ird.ts 2>/dev/null
+rt_settle; is "a symlink into a source root is recorded" \
+  "$(rt_run "printf 'x' > /tmp/rt-outside.ts && ln -sf /tmp/rt-outside.ts src/linked.ts")" "1"
+rm -f "$RT/src/linked.ts"
+rt_settle; is "a unicode filename is recorded" \
+  "$(rt_run "printf 'export const u=1;' > 'src/ünï.ts'")" "1"
+rm -f "$RT/src/ünï.ts"
+rt_settle; is "source files outside every configured root are flagged" \
+  "$(rt_run "mkdir -p server && printf 'export const h=1;' > server/h.ts")" "1"
+rm -rf "$RT/server"
+rt_settle; is "deleting a tracked implementation file is recorded" \
+  "$(rt_run "rm -f src/legacy.ts")" "1"
+git -C "$RT" checkout -- src/legacy.ts 2>/dev/null
+rt_settle; is "deleting a TEST file is not an implementation mutation" \
+  "$(rt_run "rm -f src/a.test.ts")" "0"
+git -C "$RT" checkout -- src/a.test.ts 2>/dev/null
+rt_settle; is "build output outside source roots is not flagged" \
+  "$(rt_run "mkdir -p dist && echo x > dist/o.js")" "0"
+rm -rf "$RT/dist"
+rt_settle; is "a previous command's mutation is not re-reported" \
+  "$(rt_run "grep -r export src")" "0"
+rt_settle
+rt_run "nohup bash -c 'sleep 0.5; printf \"export const bg=1;\" > src/bg.ts' >/dev/null 2>&1 &" >/dev/null
+sleep 1
+is "a detached background write is caught on the next command" "$(rt_run "echo next")" "1"
+rm -f "$RT/src/bg.ts"
+
+# ================= 26. red-team regressions: test semantics =================
+section "26. Weak and misdirected tests are rejected"
+TS="$WORK/ts"; mkdir -p "$TS"
+echo "export const parse = (s) => s.split(',');" > "$TS/parse.ts"
+tsq(){ python3 "$SRC_SCRIPTS/test-quality.py" "$TS/$1" --module-path "$TS/parse.ts" >/dev/null 2>&1; }
+printf "import {it,expect} from 'vitest';\nimport {parse} from './parse';\nit('x',()=>{expect(parse('a,b')).toBeDefined()});\n" > "$TS/weak.test.ts"
+tsq weak.test.ts; is "an existence-only assertion is rejected" "$?" "1"
+printf "import {it,expect} from 'vitest';\nimport {parse} from './parse';\nit('x',()=>{expect(1+1).toBe(2)});\n" > "$TS/unrelated.test.ts"
+tsq unrelated.test.ts; is "a test that never calls its module is rejected" "$?" "1"
+printf "import {describe,it,expect} from 'vitest';\nimport {parse,join} from './parse';\ndescribe('p',()=>{it('a',()=>{expect(parse('a,b')).toEqual(['a','b'])});it('b',()=>{expect(join(['a'])).toBe('a')})});\n" > "$TS/multi.test.ts"
+tsq multi.test.ts; is "a multi-case suite is not a false positive" "$?" "0"
+printf "import {it,expect} from 'vitest';\nimport {parse as p} from './parse';\nit('x',()=>{expect(p('a,b').length).toBe(2)});\n" > "$TS/alias.test.ts"
+tsq alias.test.ts; is "an aliased import is not a false positive" "$?" "0"
+printf "from parse import parse\ndef test_splits():\n    assert parse('a,b') == ['a','b']\n" > "$TS/test_py.py"
+python3 "$SRC_SCRIPTS/test-quality.py" "$TS/test_py.py" --module-path "$TS/parse.ts" >/dev/null 2>&1
+is "a python test is not a false positive" "$?" "0"
+printf "import {it,expect} from 'vitest';\nimport {parse} from './parse';\nit('throws',()=>{expect(()=>parse(null)).toThrow()});\n" > "$TS/throws.test.ts"
+tsq throws.test.ts; is "a throw assertion is not a false positive" "$?" "0"
+
+# ================= 27. red-team regressions: product reasoning =================
+section "27. Solution-first thinking and implausible metrics are caught"
+PQ="$WORK/pq"; mkrepo "$PQ"; mkdir -p "$PQ/docs/product"
+printf '# T\n## 1. Problem\n- **PR1** x\n## 2. Users\n- **P1** y — z\n## 8. Goals\n- **G1** g\n' > "$PQ/docs/product/PRD.md"
+pq_write(){ python3 - "$PQ" "$1" "$2" <<'PYQ'
+import json, sys
+repo, problem, target = sys.argv[1], sys.argv[2], sys.argv[3]
+json.dump({"product_version":"4.1","product":"T","slug":"t","prd_file":"docs/product/PRD.md",
+ "personas":[{"id":"P1","name":"y","primary":True,"description":"z"}],
+ "problems":[{"id":"PR1","statement":problem,"personas":["P1"],"evidence":"assumption"}],
+ "goals":[{"id":"G1","statement":"g","problems":["PR1"],
+   "metric":{"name":"return rate","baseline":"12%","target":target,"measured_by":"cohort query"}}],
+ "non_goals":["a","b","c"],
+ "risks":[{"id":"R1","assumption":"a","severity":"high","invalidated_by":"x","mitigation":"m"}],
+ "claims":[{"id":"CL1","statement":"c","type":"USER_REPORTED","confidence":0.4,"source":"3 interviews, Aug 2026",
+   "validation_status":"PLAUSIBLE","falsified_by":"f","supports":["PR1"]}],
+ "opportunities":[{"id":"OPP1","statement":"o","problems":["PR1"]}],
+ "solutions":[{"id":"SOL1","opportunity":"OPP1","statement":"s1","chosen":True},
+              {"id":"SOL2","opportunity":"OPP1","statement":"s2","rejected_because":"r"}]},
+ open(f"{repo}/docs/product/product.manifest.json","w"))
+PYQ
+}
+vpq(){ (cd "$PQ" && python3 .claude/scripts/validate-product.py docs/product/product.manifest.json 2>&1); }
+pq_write "People quit after a two-day gap." "20%"; out=$(vpq)
+hasnt "a real problem plus a sane target passes" "$out" "ERROR"
+pq_write "We should use a knowledge graph." "20%"; out=$(vpq)
+has "a solution written in the problem field is rejected" "$out" "states a solution, not a problem"
+pq_write "Build a dashboard for the team." "20%"; out=$(vpq)
+has "an imperative build-X problem is rejected" "$out" "states a solution, not a problem"
+pq_write "People quit after a two-day gap." "95%"; out=$(vpq)
+has "a target 8x its baseline is rejected" "$out" "movement"
+pq_write "People quit after a two-day gap." "40%"; out=$(vpq)
+hasnt "a 3x movement is a warning, not an error" "$out" "ERROR   G1 targets"
+
 echo; echo "=================================================="
 echo "  $PASS passed, $FAIL failed"
 [[ $FAIL -gt 0 ]] && { printf '  - %s\n' "${FAILED[@]}"; exit 1; }

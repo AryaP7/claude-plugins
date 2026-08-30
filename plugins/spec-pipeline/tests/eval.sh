@@ -121,7 +121,7 @@ m={"product_version":"4.1","product":"T","slug":"t","prd_file":"docs/product/PRD
  "personas":[{"id":"P1","name":"y","primary":True,"description":"z"}],
  "problems":[{"id":"PR1","statement":"x","personas":["P1"],"evidence":"assumption"}],
  "goals":[{"id":"G1","statement":"g","problems":["PR1"],
-   "metric":{"name":"n","baseline":"1%","target":"9%","measured_by":"q"}}],
+   "metric":{"name":"n","baseline":"10%","target":"18%","measured_by":"q"}}],
  "non_goals":["a","b","c"],
  "risks":[{"id":"R1","assumption":"a","severity":"high","invalidated_by":"x","mitigation":"m"}],
  "claims":[c],
@@ -188,6 +188,11 @@ else
   printf "  %-30s %6s\n" "irrelevant feature leaks" "$LEAK"
   echo
   printf "  %-30s %6s ms\n" "bash guard mean overhead" "$GUARD_MS"
+  echo
+  echo
+  echo "== product benchmark =="
+  python3 "$SRC/tests/product-bench.py" 2>/dev/null | tail -3 | head -1 \
+    || echo "  (product-bench.py not present)"
   echo
   echo "F1 is over fixtures with known answers, not over real projects. It measures"
   echo "whether these detectors still catch what they caught before a change --"

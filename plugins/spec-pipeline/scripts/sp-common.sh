@@ -185,18 +185,43 @@ sp_gate_reason() {
   return 1
 }
 
-# Fingerprint of every source file under the configured roots: path, mtime, size.
-# Cheap enough to run on each Bash call while a build is active, and it ignores
-# node_modules/dist/build output because those are not under source_roots.
-sp_source_state() {
-  local ROOT="$1" r
+# Would this path be gated if it existed? Path shape only -- no test-existence check,
+# so it can be asked about a file that was just deleted.
+sp_is_gated_path() {
+  local rel="$1" base ext
+  base=$(basename -- "$rel"); ext="${base##*.}"
+  case "$base" in *.test.*|*.spec.*|test_*|*_test.*) return 1 ;; esac
+  local in_src=0 r
   while IFS= read -r r; do
     [[ -z "$r" ]] && continue
-    local d="$ROOT/$r"; [[ "$r" == "." ]] && d="$ROOT"
-    [[ -d "$d" ]] || continue
-    find "$d" -type f -not -path '*/node_modules/*' -not -path '*/.git/*' \
-         -printf '%P\t%T@\t%s\n' 2>/dev/null | sed "s|^|$r/|"
-  done < <(sp_cfg_arr '.source_roots') | sort
+    [[ "$r" == "." ]] && { in_src=1; break; }
+    [[ "$rel" == "$r"/* || "$rel" == */"$r"/* ]] && { in_src=1; break; }
+  done < <(sp_cfg_arr '.source_roots')
+  [[ $in_src -eq 1 ]] || return 1
+  local is_src=0 e
+  while IFS= read -r e; do [[ "$ext" == "$e" ]] && { is_src=1; break; }; done < <(sp_cfg_arr '.source_exts')
+  [[ $is_src -eq 1 ]] || return 1
+  local t
+  while IFS= read -r t; do
+    [[ -z "$t" ]] && continue
+    [[ "$rel" == "$t"/* || "$rel" == */"$t"/* ]] && return 1
+  done < <(sp_cfg_arr '.test_roots')
+  local pth
+  while IFS= read -r pth; do
+    [[ -z "$pth" ]] && continue
+    pth="${pth#/}"; pth="${pth%/}"
+    [[ "$rel" == "$pth"/* || "$rel" == */"$pth"/* ]] && return 1
+  done < <(sp_cfg_arr '.exempt_dirs')
+  return 0
+}
+
+# Fingerprint of every source file under the configured roots.
+# Delegated to python because `find -printf ... \n` is line-based: a filename
+# containing a newline splits into two records and the mutation is missed, and
+# `-type f` skips symlinks entirely. Both were working evasion vectors.
+sp_source_state() {
+  local ROOT="$1"
+  python3 "$(dirname "${BASH_SOURCE[0]}")/sp_fingerprint.py" "$ROOT" 2>/dev/null || true
 }
 
 sp_mutations_file() { printf '%s' "$(sp_state_dir "${1:-}")/bash-mutations.json"; }

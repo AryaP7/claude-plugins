@@ -10,11 +10,15 @@ regenerated, and a fresh session reconstructs position from files rather than hi
   ctx.py module <id> <man>    one module: its MUSTs, scenarios, spec sections, ADRs
   ctx.py adr <C-id>           decisions governing one component
   ctx.py queue                the next commands to run
+  ctx.py claims [ID|--type T] typed claims with confidence and falsifier
+  ctx.py decisions [DEC-id]   product decisions, what they exclude, what rests on them
+  ctx.py uncertainty          unknowns ranked by (1-confidence) x blast radius
 Options: --max-bytes N (default 4000), --no-cache
 """
 import hashlib, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sp_layers as L
+import sp_claims as SC
 
 MAX = 4000
 
@@ -60,6 +64,15 @@ def q_summary(repo, prod, scope, arch, state, specs):
             f"{g['id']} {str(g.get('statement',''))[:60]}" for g in gs[:3]) if gs else ""))
         ngs = prod.get("non_goals") or []
         if ngs: out.append("non-goals: " + "; ".join(str(n)[:40] for n in ngs[:4]))
+        cl = prod.get("claims") or []
+        if cl:
+            grounded = sum(1 for c in cl if str(c.get("type","")).upper() in ("FACT","EVIDENCE","OBSERVATION"))
+            out.append(f"claims: {len(cl)} ({grounded} grounded)")
+            rk = SC.uncertainty_ranking(cl)
+            if rk: out.append(f"riskiest unknown: {rk[0]['id']} ({rk[0]['confidence']:.0%} confidence) "
+                              f"{rk[0]['statement'][:60]}")
+        ds = prod.get("decisions") or []
+        if ds: out.append(f"decisions: {len([d for d in ds if str(d.get('status','active')).lower()=='active'])} active")
     else:
         out.append("product: NOT DEFINED -- run /discover")
     if scope:
@@ -178,6 +191,58 @@ def q_adr(repo, cid, arch):
                 line("revisit when", d.get("revisit_when"))]
     return "\n".join(x for x in out if x)
 
+def q_claims(repo, prod, arg=None):
+    claims = (prod or {}).get("claims") or []
+    if not claims: return "no typed claims yet — run /discover"
+    if arg and not arg.startswith("--"):
+        c = next((x for x in claims if x.get("id") == arg), None)
+        if not c: raise SystemExit(f"unknown claim '{arg}'")
+        claims = [c]
+    elif arg and arg.startswith("--type"):
+        want = arg.split("=", 1)[1].upper() if "=" in arg else None
+        if want: claims = [c for c in claims if str(c.get("type", "")).upper() == want]
+    out = ["# Claims"]
+    for c in claims:
+        out.append(f"\n{c.get('id')} [{c.get('type')}, {c.get('validation_status','?')}, "
+                   f"confidence {c.get('confidence','?')}]")
+        out.append(f"  {c.get('statement','')}")
+        if c.get("source"): out.append(f"  source: {c['source']}")
+        if c.get("falsified_by"): out.append(f"  falsified by: {c['falsified_by']}")
+        if c.get("supports"): out.append(f"  supports: {', '.join(c['supports'])}")
+    return "\n".join(out)
+
+
+def q_decisions(repo, prod, arg=None):
+    decs = (prod or {}).get("decisions") or []
+    if not decs: return "no product decisions recorded yet"
+    if arg: decs = [d for d in decs if d.get("id") == arg] or decs
+    out = ["# Product decisions"]
+    for d in decs:
+        out.append(f"\n{d.get('id')} [{d.get('status','active')}] {d.get('statement','')}")
+        if d.get("rationale"): out.append(f"  because: {d['rationale']}")
+        if d.get("excludes_tags"): out.append(f"  excludes tags: {', '.join(d['excludes_tags'])}"
+                                              + (f" (in {d['scope']})" if d.get("scope") else ""))
+        if d.get("excludes_features"): out.append(f"  excludes features: {', '.join(d['excludes_features'])}")
+        if d.get("based_on"): out.append(f"  rests on: {', '.join(d['based_on'])}")
+        if d.get("revisit_when"): out.append(f"  revisit when: {d['revisit_when']}")
+        if d.get("supersedes"): out.append(f"  supersedes: {d['supersedes']}")
+    return "\n".join(out)
+
+
+def q_uncertainty(repo, prod):
+    ranked = SC.uncertainty_ranking((prod or {}).get("claims") or [])
+    if not ranked: return "no unvalidated claims recorded"
+    out = ["# Unknowns, most dangerous first",
+           "# risk = (1 - confidence) x (1 + how many things depend on it)"]
+    for r in ranked[:10]:
+        out.append(f"\n{r['id']} risk {r['risk']} [{r['type']}, confidence {r['confidence']:.0%}, "
+                   f"{r['depends']} dependent(s)]")
+        out.append(f"  {r['statement']}")
+        if r["falsified_by"]: out.append(f"  falsified by: {r['falsified_by']}")
+        if r["cheapest_test"]: out.append(f"  cheapest test: {r['cheapest_test']}")
+    return "\n".join(out)
+
+
 def q_queue(repo, scope):
     if not scope: return "no scope manifest -- run /discover then /scope"
     feats = L.index(scope.get("features"))
@@ -215,6 +280,12 @@ def main():
         print(cap(q_summary(repo, prod, scope, arch, state, specs), limit)); return
     if cmd == "queue":
         print(cap(q_queue(repo, scope), limit)); return
+    if cmd == "claims":
+        print(cap(q_claims(repo, prod, rest[0] if rest else None), limit)); return
+    if cmd == "decisions":
+        print(cap(q_decisions(repo, prod, rest[0] if rest else None), limit)); return
+    if cmd == "uncertainty":
+        print(cap(q_uncertainty(repo, prod), limit)); return
     if cmd == "feature":
         fid = rest[0] if rest else sys.exit("usage: ctx.py feature <F-id>")
         specs = L.spec_manifests(repo)

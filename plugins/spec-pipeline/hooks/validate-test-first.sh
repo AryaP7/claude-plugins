@@ -36,63 +36,8 @@ case "$file_path" in /*) rel="${file_path#"$ROOT"/}" ;; *) rel="$file_path" ;; e
 [[ "$rel" == /* ]] && rel="${rel#/}"
 base=$(basename -- "$rel"); ext="${base##*.}"; stem="${base%.*}"; dir=$(dirname -- "$rel")
 
-# --- 3. only gate configured source roots and source extensions ---
-in_src=0
-while IFS= read -r r; do
-  [[ -z "$r" ]] && continue
-  [[ "$r" == "." ]] && { in_src=1; break; }
-  [[ "$rel" == "$r"/* || "$rel" == */"$r"/* ]] && { in_src=1; break; }
-done < <(sp_cfg_arr '.source_roots')
-[[ $in_src -eq 1 ]] || exit 0
-
-is_src=0
-while IFS= read -r e; do [[ "$ext" == "$e" ]] && { is_src=1; break; }; done < <(sp_cfg_arr '.source_exts')
-[[ $is_src -eq 1 ]] || exit 0
-
-# --- 4. the file IS a test (filename shape only -- directories are NOT exempt) ---
-case "$base" in *.test.*|*.spec.*|test_*|*_test.*) exit 0 ;; esac
-# a real test directory, matched as a whole path segment
-while IFS= read -r t; do
-  [[ -z "$t" ]] && continue
-  [[ "$rel" == "$t"/* || "$rel" == */"$t"/* ]] && exit 0
-done < <(sp_cfg_arr '.test_roots')
-
-# --- 5. type/schema exemption: whole directory segments only, never substrings ---
-while IFS= read -r p; do
-  [[ -z "$p" ]] && continue
-  p="${p#/}"; p="${p%/}"
-  [[ "$rel" == "$p"/* || "$rel" == */"$p"/* ]] && exit 0
-done < <(sp_cfg_arr '.exempt_dirs')
-
-# --- 6. resolve the expected test from configured patterns ---
-expected=""; found=""
-while IFS= read -r pat; do
-  [[ -z "$pat" ]] && continue
-  c="${pat//\{dir\}/$dir}"; c="${c//\{stem\}/$stem}"; c="${c//\{ext\}/$ext}"; c="${c#./}"
-  [[ -z "$expected" ]] && expected="$c"
-  [[ -f "$ROOT/$c" ]] && { found="$ROOT/$c"; break; }
-done < <(sp_cfg_arr '.test_name_patterns')
-
-# bounded fallback: configured test roots only, exact stem, test-shaped filename
-if [[ -z "$found" ]]; then
-  while IFS= read -r t; do
-    [[ -z "$t" || ! -d "$ROOT/$t" ]] && continue
-    hit=$(find "$ROOT/$t" -maxdepth 4 -type f \
-           \( -name "test_${stem}.*" -o -name "${stem}_test.*" \
-              -o -name "${stem}.test.*" -o -name "${stem}.spec.*" \) -print -quit 2>/dev/null)
-    [[ -n "$hit" ]] && { found="$hit"; break; }
-  done < <(sp_cfg_arr '.test_roots')
+# --- 3-7. shared gate decision (see sp_gate_reason in sp-common.sh) ---
+if reason=$(sp_gate_reason "$ROOT" "$rel"); then
+  sp_deny "TEST-FIRST GATE: $reason Do not rename this file, move it outside a source root, or widen the exempt directories to get past this gate."
 fi
-
-[[ -n "$expected" ]] || expected="${dir}/${stem}.test.${ext}"
-
-if [[ -z "$found" ]]; then
-  sp_deny "TEST-FIRST GATE: no test exists for $rel. Write $expected first, with one test per bdd_scenario listed for this module in the manifest, asserting its Given/When/Then. Do not rename this file, move it outside a source root, or widen the exempt directories to get past this gate."
-fi
-
-# --- 7. the test must actually declare a test, not merely exist ---
-if ! grep -Eq '(^|[^A-Za-z0-9_])(it|test|describe|expect)[[:space:]]*\(|def[[:space:]]+test_|func[[:space:]]+Test[A-Z]|#\[(test|tokio::test)\]|@Test|it_should' "$found" 2>/dev/null; then
-  sp_deny "EMPTY TEST: $found exists but declares no test case. A placeholder file does not satisfy the test-first gate. Write the actual assertions for this module's bdd_scenarios, then retry this write."
-fi
-
 exit 0

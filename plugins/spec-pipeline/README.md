@@ -1,4 +1,4 @@
-# spec-pipeline v4
+# spec-pipeline v5
 
 Five layers, each with a deterministic gate, from a rough idea to committed code.
 
@@ -46,6 +46,20 @@ Each row has a test in `tests/run.sh`. If a claim is not in this table, it is no
 | A file path containing shell metacharacters is not executed | `run-checks.sh` | 14 |
 | A fresh session reconstructs position from files, with no conversation history | `ctx.py summary` | 13 |
 | Skill frontmatter parses, and no value silently becomes a list | test 16 | 16 |
+| A shell write to an implementation file with no test is **detected and recorded** | `bash-guard.sh` | 17 |
+| A shell command that writes the gate's own config or state is **denied** | `bash-guard.sh pre` | 17 |
+| Restoring a file to its committed state is **not** a false positive | `bash-guard.sh` | 17 |
+| A build cannot finish while an ungated shell mutation is unresolved | `spec-state.sh finish` | 17 |
+| The ledger can only be cleared by writing the test or reverting | `clear-mutations` | 17 |
+| A tautological, assertion-free, empty or skipped test is rejected before the suite runs | `test-quality.py` | 18 |
+| Verification depth escalates only for requirements marked critical | `dod-verify.py` | 19 |
+| An ASSUMPTION held above 0.7 confidence is rejected | `sp_claims.py` | 20 |
+| EVIDENCE sourced to personal experience is rejected | `sp_claims.py` | 20 |
+| An assumption with no falsifier is rejected | `sp_claims.py` | 20 |
+| An opportunity with fewer than two solution options is rejected | `validate-product.py` | 20 |
+| A feature contradicting an active decision is reported, with the decision named | `find_contradictions` | 21 |
+| A decision resting on a contradicted claim is reported as stale | `stale_claims` | 21 |
+| v4.0 product manifests still validate unchanged | version gate | 24 |
 
 ## What is model judgement
 
@@ -129,16 +143,17 @@ Work in a repo **inside the session** — the gates fire on `Write`/`Edit`, whic
 ## Tests
 
 ```bash
-bash tests/run.sh        # 55 assertions
+bash tests/run.sh        # 108 assertions -- the regression gate
 bash tests/run.sh -v     # name each one
+bash tests/eval.sh       # detection rates, context size, latency
 ```
 
 Runs against both the drop-in and packaged layouts. Every guarantee in the table above has a test; add one before adding a claim.
 
 ## Known weaknesses
 
-1. **Name-matching, not behaviour.** `dod-verify.py` proves a passing test *named* for each requirement exists. A dishonest test passes.
-2. **`Bash` is not gated.** The hooks match `Write|Edit`. An agent with `Bash` can write a file through `python3 -c`, `git checkout --`, or a script. The gate raises the cost of bypassing; it does not make it impossible.
+1. **Structural, not semantic.** `test-quality.py` rejects tests that cannot possibly prove anything — no assertion, tautology, empty, skipped. A test that asserts the *wrong* behaviour convincingly still passes. Coverage escalation raises confidence; it does not establish correctness.
+2. **Bash is detected, not prevented.** `PostToolUse` cannot block, so a shell write happens and is then recorded. The build cannot *finish* with an unresolved entry, which is the strongest guarantee this hook model allows. Residual gaps, stated plainly: a mutation to a path outside `source_roots` is not fingerprinted; a command that writes and then restores a file within one invocation leaves no trace; `run_in_background: true` may complete after the post hook samples; and an agent that edits the ledger by a path the protection regex misses could hide an entry — the regex covers redirects, `tee`, `sed -i`, `mv`/`cp`/`rm`, `truncate`, `dd`, `python -c` and `node -e`, not every conceivable form.
 3. **Self-reported severity.** DREAD scores and constraint conflicts are checked for internal consistency, not truth. A threat scored 29 skips the test requirement; a threat never written down cannot be checked at all.
 4. **Reporter coverage.** Machine-readable pass/fail is parsed for vitest, jest, pytest, `go test -json` and cargo. Any other runner needs `test_json_cmd`/`test_reporter` set by hand; `detect-stack.sh` warns when it cannot infer one.
 5. **Concurrency.** State writes are atomic and `flock`-guarded where `flock` exists (Linux). On macOS without it, two concurrent builds in one repo can still interleave.

@@ -46,7 +46,7 @@ case "$cmd" in
       jq -c '{status,manifest,completed:(.completed_modules//[]|length),blocked:(.blocked//{}|keys)}' "$F" >&2
       exit 2
     fi
-    rm -f "$DODF"
+    rm -f "$DODF" "$(sp_mutations_file)"
     jq -n --arg m "$man" --arg t "$(date -u +%FT%TZ)" \
       '{status:"IN_PROGRESS", manifest:$m, started:$t, completed_modules:[],
         failed_retries:{}, blocked:{}, current:null}' > "$F"
@@ -119,6 +119,16 @@ case "$cmd" in
     else
       echo "REFUSED: manifest not readable at '$man'" >&2; fail=1
     fi
+    MUT="$(sp_mutations_file)"
+    if [[ -f "$MUT" ]]; then
+      nmut=$(jq -r '(.unresolved // []) | length' "$MUT" 2>/dev/null || echo 0)
+      if [[ "$nmut" =~ ^[0-9]+$ ]] && (( nmut > 0 )); then
+        echo "REFUSED: $nmut ungated Bash mutation(s) unresolved:" >&2
+        jq -r '(.unresolved // [])[] | "  - \(.file): \(.reason)"' "$MUT" >&2 2>/dev/null | head -10
+        echo "  Write the missing test(s), or revert with 'git checkout -- <path>', then run: spec-state.sh clear-mutations <file>" >&2
+        fail=1
+      fi
+    fi
     if [[ ! -f "$DODF" ]]; then
       echo "REFUSED: no Definition-of-Done receipt. Run dod-verify.py against the manifest first." >&2; fail=1
     elif [[ "$(jq -r '.ok // false' "$DODF" 2>/dev/null)" != "true" ]]; then
@@ -129,6 +139,36 @@ case "$cmd" in
     fi
     write_state '.status = "COMPLETE" | .finished = $t' --arg t "$(date -u +%FT%TZ)"
     cat "$F" ;;
+
+  mutations)
+    MUT="$(sp_mutations_file)"
+    [[ -f "$MUT" ]] && cat "$MUT" || echo '{"unresolved":[]}' ;;
+
+  clear-mutations)
+    # Only clears an entry that is now genuinely gated -- either the file has a
+    # valid test, or it matches HEAD. It cannot be used to wave a violation through.
+    MUT="$(sp_mutations_file)"; f="${2:-}"
+    [[ -f "$MUT" ]] || { echo '{"unresolved":[]}'; exit 0; }
+    ROOT="$(sp_project_dir)"
+    keep=$(jq -c '(.unresolved // [])[]' "$MUT")
+    out="[]"
+    while IFS= read -r e; do
+      [[ -z "$e" ]] && continue
+      rel=$(jq -r '.file' <<<"$e")
+      if [[ -n "$f" && "$rel" != "$f" ]]; then out=$(jq -c --argjson x "$e" '. + [$x]' <<<"$out"); continue; fi
+      resolved=0
+      if [[ ! -f "$ROOT/$rel" ]]; then resolved=1                       # reverted/deleted
+      elif git -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1 && \
+           git -C "$ROOT" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1 && \
+           git -C "$ROOT" diff --quiet HEAD -- "$rel" 2>/dev/null; then resolved=1   # back to committed state
+      elif ! sp_gate_reason "$ROOT" "$rel" >/dev/null; then resolved=1; fi           # now has a real test
+      if (( resolved == 0 )); then
+        echo "still unresolved: $rel ($(sp_gate_reason "$ROOT" "$rel"))" >&2
+        out=$(jq -c --argjson x "$e" '. + [$x]' <<<"$out")
+      fi
+    done <<< "$keep"
+    tmp=$(mktemp "$S/.mut.XXXXXX"); jq --argjson u "$out" '.unresolved = $u' "$MUT" > "$tmp" && mv -f "$tmp" "$MUT"
+    cat "$MUT" ;;
 
   *) echo "unknown command: $cmd" >&2; exit 1 ;;
 esac

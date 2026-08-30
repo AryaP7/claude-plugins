@@ -12,6 +12,7 @@ Exit 0 = clean (warnings allowed), 1 = errors, 2 = unreadable.
 import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sp_layers as L
+import sp_claims as C
 
 E, W = [], []
 def err(m): E.append(m)
@@ -19,7 +20,8 @@ def warn(m): W.append(m)
 
 ID = {"personas": r"P\d+", "problems": r"PR\d+", "goals": r"G\d+", "risks": r"R\d+",
       "constraints": r"CN\d+", "assumptions": r"A\d+", "jobs": r"J\d+",
-      "open_questions": r"Q\d+"}
+      "open_questions": r"Q\d+", "claims": r"CL\d+", "opportunities": r"OPP\d+",
+      "solutions": r"SOL\d+", "decisions": r"DEC-\d+"}
 # "TBD" anywhere, not only as the entire value -- v3 accepted "TBD - to be determined".
 PLACEHOLDER = re.compile(r"\b(tbd|to be determined|todo|n/?a|figure out|decide later)\b|^\s*[-?]+\s*$", re.I)
 # A target must carry a quantity with meaning, not merely contain a digit.
@@ -70,6 +72,63 @@ def main():
     assumptions = collect(m, "assumptions", required=False)
     jobs        = collect(m, "jobs", required=False)
     collect(m, "open_questions", required=False)
+    claims      = collect(m, "claims", required=False)
+    opportunities = collect(m, "opportunities", required=False)
+    solutions   = collect(m, "solutions", required=False)
+    decisions   = collect(m, "decisions", required=False)
+
+    # Version gate keeps existing v4.0 product manifests valid while requiring the
+    # richer model for anything authored from 4.1 onward.
+    try:
+        ver = float(str(m.get("product_version", "4.0"))[:3])
+    except ValueError:
+        ver = 4.0
+    strict = ver >= 4.1
+
+    # ---- typed claims -------------------------------------------------------
+    for cid, c in claims.items():
+        for msg, sev in C.claim_problems(c):
+            (err if sev == "error" else warn)(msg)
+        for ref in (c.get("supports") or []) + (c.get("blocks") or []):
+            if ref not in goals and ref not in problems and ref not in opportunities:
+                warn(f"{cid} references '{ref}', which is not a goal, problem or opportunity")
+    if strict and not claims:
+        err("no claims — from product_version 4.1 the important statements must be typed "
+            "(FACT / EVIDENCE / OBSERVATION / USER_REPORTED / INFERENCE / ASSUMPTION / "
+            "HYPOTHESIS / DECISION / UNKNOWN) so belief cannot pass as knowledge")
+    elif not claims:
+        warn("no claims recorded; set product_version 4.1 and type the important statements "
+             "so evidence and assumption stay distinguishable")
+
+    # ---- opportunity -> solution options -> feature --------------------------
+    for oid, o in opportunities.items():
+        if not (o.get("problems") or []):
+            err(f"{oid} addresses no problem")
+        for x in o.get("problems") or []:
+            if x not in problems: err(f"{oid} references unknown problem '{x}'")
+        opts = [sl for sl in solutions.values() if sl.get("opportunity") == oid]
+        if len(opts) < 2:
+            err(f"{oid} has {len(opts)} solution option(s). Evaluate at least two before "
+                f"committing to one, or the first idea wins by default.")
+        chosen = [sl for sl in opts if sl.get("chosen")]
+        if len(chosen) > 1:
+            err(f"{oid} has {len(chosen)} solutions marked chosen; exactly one may be")
+    for sid, sl in solutions.items():
+        if sl.get("opportunity") and sl["opportunity"] not in opportunities:
+            err(f"{sid} references unknown opportunity '{sl['opportunity']}'")
+        if not str(sl.get("rejected_because", "")).strip() and not sl.get("chosen"):
+            warn(f"{sid} was not chosen but records no reason; the rejected option is the half "
+                 f"future-you will want")
+
+    # ---- product decisions ---------------------------------------------------
+    for did, d in decisions.items():
+        for msg, sev in C.decision_problems(d, claim_ids=set(claims)):
+            (err if sev == "error" else warn)(msg)
+        sup = d.get("supersedes")
+        if sup and sup not in decisions:
+            err(f"{did} supersedes unknown decision '{sup}'")
+        if sup and str(decisions.get(sup, {}).get("status", "active")).lower() == "active":
+            err(f"{did} supersedes {sup}, but {sup} is still marked active")
 
     if not problems: err("no problems stated — there is nothing to solve")
     if not goals:    err("no goals — there is no way to tell whether this worked")

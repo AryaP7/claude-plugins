@@ -12,6 +12,7 @@ Exit 0 = chain intact (warnings allowed), 1 = broken links, 2 = nothing to trace
 import json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sp_layers as L
+import sp_claims as SC
 
 BREAKS, WARNS = [], []
 def brk(layer, msg): BREAKS.append((layer, msg))
@@ -43,6 +44,8 @@ def main():
     specs    = L.spec_manifests(repo)
     state    = L.load_state(repo)
 
+    if prod and (prod.get("claims") or prod.get("decisions")):
+        pass
     if not any([prod, scope, arch, specs]):
         print("Nothing to trace: no product, scope, architecture or spec manifests found.\n"
               "Start with /discover.", file=sys.stderr)
@@ -73,6 +76,21 @@ def main():
     for rid, r in RK.items():
         if not str(r.get("invalidated_by", "")).strip():
             brk("product", f"risk {rid} has no invalidation signal — it cannot be disproved, so it is a belief")
+
+    # ---------- DECISIONS vs SCOPE: mechanical contradiction detection ----------
+    P_CLAIMS = (prod or {}).get("claims") or []
+    P_DECS   = (prod or {}).get("decisions") or []
+    for did, fid, msg in SC.find_contradictions(P_DECS, (scope or {}).get("features")):
+        brk("planning", f"CONTRADICTION: {msg}")
+    for did, cid, msg in SC.stale_claims(P_CLAIMS, P_DECS):
+        brk("product", f"STALE: {msg}")
+    cl_index = {c.get("id"): c for c in P_CLAIMS if c.get("id")}
+    for d in P_DECS:
+        if str(d.get("status", "active")).lower() != "active":
+            continue
+        for cid in d.get("based_on") or []:
+            if cid not in cl_index:
+                brk("product", f"{d.get('id')} is based on unknown claim '{cid}'")
 
     # ---------- PLANNING -> ARCHITECTURE ----------
     for fid, f in F.items():

@@ -91,6 +91,10 @@ jq -n \
     typecheck_timeout: 120,
     test_timeout: 180,
     max_report_lines: 40,
+    retry_cap: 3,
+    verification_depth: "auto",
+    coverage_cmd: "",
+    coverage_threshold: 80,
     dread_test_threshold: 30
   }' > "$CFG"
 

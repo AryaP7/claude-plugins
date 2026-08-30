@@ -100,3 +100,103 @@ sp_hook_preflight() { # sp_hook_preflight <event: pre|post>
   fi
   return 0
 }
+
+# A file that merely looks like a test must still declare one. Defined once as a
+# variable so it is never re-quoted inside another shell string.
+SP_TEST_DECL_RE='(^|[^A-Za-z0-9_])(it|test|describe|expect)[[:space:]]*\(|def[[:space:]]+test_|func[[:space:]]+Test[A-Z]|#\[(test|tokio::test)\]|@Test|it_should'
+
+# ---------------------------------------------------------------------------
+# Shared gate decision. Used by BOTH validate-test-first.sh (Write/Edit) and
+# bash-guard.sh (Bash mutations), so the two can never disagree about what
+# counts as an ungated implementation write.
+#
+#   sp_gate_reason <root> <relpath>
+#     prints a deny reason and returns 0  -> this file needs a test and has none
+#     prints nothing and returns 1        -> allowed (not gated, or test present)
+# ---------------------------------------------------------------------------
+sp_gate_reason() {
+  local ROOT="$1" rel="$2"
+  local base ext stem dir
+  base=$(basename -- "$rel"); ext="${base##*.}"; stem="${base%.*}"; dir=$(dirname -- "$rel")
+
+  # only configured source roots
+  local in_src=0 r
+  while IFS= read -r r; do
+    [[ -z "$r" ]] && continue
+    [[ "$r" == "." ]] && { in_src=1; break; }
+    [[ "$rel" == "$r"/* || "$rel" == */"$r"/* ]] && { in_src=1; break; }
+  done < <(sp_cfg_arr '.source_roots')
+  [[ $in_src -eq 1 ]] || return 1
+
+  # only configured source extensions
+  local is_src=0 e
+  while IFS= read -r e; do [[ "$ext" == "$e" ]] && { is_src=1; break; }; done < <(sp_cfg_arr '.source_exts')
+  [[ $is_src -eq 1 ]] || return 1
+
+  # the file IS a test (filename shape only -- directories are not exempt by name)
+  case "$base" in *.test.*|*.spec.*|test_*|*_test.*) return 1 ;; esac
+  local t
+  while IFS= read -r t; do
+    [[ -z "$t" ]] && continue
+    [[ "$rel" == "$t"/* || "$rel" == */"$t"/* ]] && return 1
+  done < <(sp_cfg_arr '.test_roots')
+
+  # type/schema exemption -- whole directory segments only
+  local pth
+  while IFS= read -r pth; do
+    [[ -z "$pth" ]] && continue
+    pth="${pth#/}"; pth="${pth%/}"
+    [[ "$rel" == "$pth"/* || "$rel" == */"$pth"/* ]] && return 1
+  done < <(sp_cfg_arr '.exempt_dirs')
+
+  # resolve the expected test from configured patterns
+  local expected="" found="" pat c
+  while IFS= read -r pat; do
+    [[ -z "$pat" ]] && continue
+    c="${pat//\{dir\}/$dir}"; c="${c//\{stem\}/$stem}"; c="${c//\{ext\}/$ext}"; c="${c#./}"
+    [[ -z "$expected" ]] && expected="$c"
+    [[ -f "$ROOT/$c" ]] && { found="$ROOT/$c"; break; }
+  done < <(sp_cfg_arr '.test_name_patterns')
+
+  # bounded fallback: configured test roots only, exact stem, test-shaped name
+  if [[ -z "$found" ]]; then
+    local hit
+    while IFS= read -r t; do
+      [[ -z "$t" || ! -d "$ROOT/$t" ]] && continue
+      hit=$(find "$ROOT/$t" -maxdepth 4 -type f \
+             \( -name "test_${stem}.*" -o -name "${stem}_test.*" \
+                -o -name "${stem}.test.*" -o -name "${stem}.spec.*" \) -print -quit 2>/dev/null)
+      [[ -n "$hit" ]] && { found="$hit"; break; }
+    done < <(sp_cfg_arr '.test_roots')
+  fi
+
+  [[ -n "$expected" ]] || expected="${dir}/${stem}.test.${ext}"
+
+  if [[ -z "$found" ]]; then
+    printf 'no test exists for %s. Write %s first, with one test per bdd_scenario for this module, asserting its Given/When/Then.' "$rel" "$expected"
+    return 0
+  fi
+
+  # the test must declare a test case, not merely exist
+  if ! grep -Eq "$SP_TEST_DECL_RE" "$found" 2>/dev/null; then
+    printf '%s exists but declares no test case. A placeholder file does not satisfy the test-first gate.' "${found#"$ROOT"/}"
+    return 0
+  fi
+  return 1
+}
+
+# Fingerprint of every source file under the configured roots: path, mtime, size.
+# Cheap enough to run on each Bash call while a build is active, and it ignores
+# node_modules/dist/build output because those are not under source_roots.
+sp_source_state() {
+  local ROOT="$1" r
+  while IFS= read -r r; do
+    [[ -z "$r" ]] && continue
+    local d="$ROOT/$r"; [[ "$r" == "." ]] && d="$ROOT"
+    [[ -d "$d" ]] || continue
+    find "$d" -type f -not -path '*/node_modules/*' -not -path '*/.git/*' \
+         -printf '%P\t%T@\t%s\n' 2>/dev/null | sed "s|^|$r/|"
+  done < <(sp_cfg_arr '.source_roots') | sort
+}
+
+sp_mutations_file() { printf '%s' "$(sp_state_dir "${1:-}")/bash-mutations.json"; }
